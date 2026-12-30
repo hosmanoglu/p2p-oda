@@ -47,3 +47,6 @@ Bu sayede bugün saf Rust `ImaAdpcmCodec` kullanırken yarın tek satır değiş
 
 ## 7. `Drop` Trait'i ve RAII (Otomatik Kaynak Temizliği)
 Bir yapı kapsam dışına çıktığında Rust onun `drop(&mut self)` metodunu otomatik çağırır. `CameraCapture` ve `ScreenCapture` kapandığında arka plan iş parçacıkları ve donanım akışları sızıntı olmadan otomatik durur.
+
+## 8. `async move` ve Sahiplik Taşınması
+`tokio::spawn(async move { ... })` bloğu dışarıdaki değişkenlerin sahipliğini içine taşır (`move`). Bloğun dışında da aynı veriye (örneğin `offer.name`) ihtiyacımız varsa taşımadan önce `let offer_name = offer.name.clone();` ile küçük alanı kopyalarız.

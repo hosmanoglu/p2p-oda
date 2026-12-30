@@ -14,3 +14,7 @@
   - `cpal 0.18` ile mikrofon/hoparlör motoru + RMS tabanlı VAD (sessizlikte 0 paket) + 4:1 sıkıştırmalı saf Rust 16 kHz IMA-ADPCM (~65 kbps) ses codec'i yazıldı.
   - `nokhwa 0.10` ile canlı kamera yakalayıcı (`CameraCapture`), `xcap 0.11` ile ekran yakalayıcı (`ScreenCapture`) ve iki katmanlı Simulcast (`Thumbnail` 160x90 + `Active` 640x360/1280x720) video codec'i yazıldı.
   - `cargo test -p p2p-oda-media`: **3/3 test geçti**.
+
+- **Aşama a–f (Uygulama — `p2p-oda` GUI + `p2p-oda-cli` CLI)**:
+  - `egui`/`eframe 0.31` ile saf Rust masaüstü arayüzü yazıldı: Oda Oluştur, Biletle Katıl, İki Yönlü Hole Punch (Answer), STUN/UPnP aç-kapa, Katılımcı listesinde bağlantı türü rozeti (`IPv6 Doğrudan`, `UPnP`, `LAN`, `Hole Punch`, `Peer Üzerinden`), yazışma, BLAKE3 dosya paylaşımı/indirme, Mikrofon+VAD seviye çubuğu, Kamera, Ekran Paylaşımı ve donanımsız Test Deseni.
+  - İki ayrı process ile canlı CLI testi yapıldı: Hüseyin'in Mac'inde global IPv6 (`2a00:1d35:...`) otomatik keşfedildi, iki process sunucusuz **IPv6 Doğrudan** bağlanıp yazıştı.
