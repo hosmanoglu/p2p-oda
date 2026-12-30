@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use p2p_oda_core::node::{NodeConfig, RoomEvent, RoomNode};
 use p2p_oda_core::protocol::FileOffer;
+use p2p_oda_core::safe_path::safe_file_name;
 use p2p_oda_core::ticket::{AnswerTicket, RoomTicket};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -124,7 +125,7 @@ async fn main() -> Result<()> {
                     let idx = list.len();
                     println!(
                         "[DOSYA #{idx}] {} ({} byte) — Gönderen: {} | İndirmek için: /dl {idx} ./{}",
-                        offer.name, offer.size, offer.seeder_name, offer.name
+                        offer.name, offer.size, offer.seeder_name, safe_file_name(&offer.name)
                     );
                     list.push(offer);
                 }

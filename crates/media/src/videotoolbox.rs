@@ -360,6 +360,9 @@ impl VtDecoder {
 fn pixel_buffer_to_rgba(pb: &apple_cf::cv::CVPixelBuffer) -> Result<VideoFrame> {
     let w = pb.width();
     let h = pb.height();
+    if w == 0 || h == 0 || w > 1920 || h > 1920 {
+        bail!("VideoToolbox karesi boyut sınırını aşıyor: {w}x{h}");
+    }
     let fmt = pb.pixel_format();
     let mut rgba = vec![0u8; w * h * 4];
 
@@ -371,6 +374,9 @@ fn pixel_buffer_to_rgba(pb: &apple_cf::cv::CVPixelBuffer) -> Result<VideoFrame> 
         for y in 0..h {
             for x in 0..w {
                 let s = y * stride + x * 4;
+                if s + 3 >= src.len() {
+                    bail!("BGRA satır uzunluğu geçersiz");
+                }
                 let d = (y * w + x) * 4;
                 rgba[d] = src[s + 2];
                 rgba[d + 1] = src[s + 1];
@@ -390,8 +396,12 @@ fn pixel_buffer_to_rgba(pb: &apple_cf::cv::CVPixelBuffer) -> Result<VideoFrame> 
         let cp = unsafe { guard.plane_data(1) }.ok_or_else(|| anyhow!("UV düzlemi okunamadı"))?;
         for y in 0..h {
             for x in 0..w {
-                let yv = yp[y * ys + x] as i32;
+                let yi = y * ys + x;
                 let ci = (y / 2) * cs + (x / 2) * 2;
+                if yi >= yp.len() || ci + 1 >= cp.len() {
+                    bail!("NV12 düzlem boyutu geçersiz");
+                }
+                let yv = yp[yi] as i32;
                 let u = cp[ci] as i32 - 128;
                 let v = cp[ci + 1] as i32 - 128;
                 let (r, g, b) = if full_range {

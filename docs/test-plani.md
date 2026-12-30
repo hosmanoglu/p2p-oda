@@ -20,6 +20,9 @@ Kapsam:
 3. **Kamera**: "Kamera Aç" butonuna basın, macOS izin penceresini onaylayın, kendi önizlemenizin göründüğünü doğrulayın.
 4. **Ekran Paylaşımı**: "Ekran Paylaş" butonuna basın, macOS Ekran Kaydı iznini verin (gerekirse uygulamayı yeniden başlatın), ekran önizlemesinin aktığını doğrulayın.
 
+5. **Güvenlik duvarı (Windows):** İlk açılışta Windows Defender Güvenlik Duvarı izin sorarsa **İzin ver** deyin. İzin verilmezse karşı taraf bağlanamayabilir. Ayrıntı: `docs/guvenlik.md`.
+6. **Güvenlik duvarı (macOS):** Gelen bağlantı izni sorulursa izin verin.
+
 ## 3. Türkiye – Hollanda (TR–NL) Ev İnterneti Testi
 
 ### Adım 0: İki Tarafta IPv6 Kontrolü

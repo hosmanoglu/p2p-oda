@@ -59,3 +59,10 @@ Bir yapı kapsam dışına çıktığında Rust onun `drop(&mut self)` metodunu 
 - **FFI (Foreign Function Interface):** Rust dışındaki (C/Objective-C) kütüphaneleri çağırmaktır. Apple'ın CoreMedia fonksiyonları (`CMSampleBufferCreateReady` gibi) `unsafe extern` olarak gelir; derleyici işaretçilerin geçerliliğini bilemez.
 - **`unsafe`:** Bu bloklarda sorumluluk geliştiriciye geçer. Her `unsafe` bloğunun üstüne neden güvenli olduğunu yazan bir `// SAFETY:` yorumu koyduk (ör. bellek, CoreMedia nesnesi düşürülene kadar canlı kalır).
 - **`#[cfg(target_os = "macos")]`:** Kodu yalnızca belirli platformda derler. Böylece VideoToolbox kodu Windows derlemesine hiç girmez ve Windows openh264 kullanır.
+
+
+## 11. Oda sırrı, MAC ve sabit zamanlı karşılaştırma
+Oda bileti rastgele 32 baytlık bir sır taşır. Bağlanan taraf bu sırrı göndermez; BLAKE3 anahtarlı MAC ile sırrı bildiğini kanıtlar. MAC'leri `==` ile karşılaştırmak, ilk farklı baytta durduğu için zamanlama sızdırabilir. Sabit zamanlı karşılaştırmada tüm baytlar XOR ile biriktirilir ve süre veriye bağlı olmaz.
+
+## 12. Güvenilmeyen dosya adı
+Karşıdan gelen dosya adı bir yol olabilir. `rsplit` ile `/` ve `\\` ayraçlarından sonraki son parça alınır; böylece `../` ve `C:\\` etkisiz kalır. `Path` birleştirmeden önce bu temizlik yapılmazsa dosya indirme klasörünün dışına yazılabilir.

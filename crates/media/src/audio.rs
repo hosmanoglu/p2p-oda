@@ -532,3 +532,16 @@ mod tests {
         assert!(sp2 && rms2 > 0.2);
     }
 }
+
+#[cfg(test)]
+mod garbage_tests {
+    use super::*;
+
+    #[test]
+    fn opus_decoder_rejects_garbage_without_panic() {
+        let mut codec = OpusCodec::new(DEFAULT_OPUS_BITRATE_BPS).unwrap();
+        for junk in [b"".as_slice(), &[0xff, 0xff, 0xff], &[0u8; 64], &[0x7f; 200]] {
+            let _ = codec.decode(junk);
+        }
+    }
+}

@@ -212,7 +212,13 @@ pub async fn discover_local_addresses(
     report
 }
 
-fn try_upnp_map(local_addr: SocketAddr) -> Option<SocketAddr> {
+/// UPnP port eşlemesinin kira süresi (saniye). Uygulama açıkken yarısında yenilenir;
+/// uygulama çökerse eşleme en geç bu süre sonunda router'dan kendiliğinden silinir.
+pub const UPNP_LEASE_SECS: u32 = 1800;
+
+/// Yalnızca kendi UDP portumuzu router'da eşler. Başarılıysa dış IPv4:port döner,
+/// eşleme başarısızsa None (önceden sonuç yok sayılıyordu).
+pub fn try_upnp_map(local_addr: SocketAddr) -> Option<SocketAddr> {
     let opts = igd_next::SearchOptions {
         timeout: Some(Duration::from_secs(2)),
         ..Default::default()
@@ -220,14 +226,39 @@ fn try_upnp_map(local_addr: SocketAddr) -> Option<SocketAddr> {
     let gateway = igd_next::search_gateway(opts).ok()?;
     let ext_ip = gateway.get_external_ip().ok()?;
     let port = local_addr.port();
-    let _ = gateway.add_port(
-        igd_next::PortMappingProtocol::UDP,
-        port,
-        local_addr,
-        3600,
-        "p2p-oda",
-    );
+    if port == 0 {
+        return None;
+    }
+    // Sadece UDP ve sadece bizim portumuz; TCP veya başka port açılmaz.
+    gateway
+        .add_port(
+            igd_next::PortMappingProtocol::UDP,
+            port,
+            local_addr,
+            UPNP_LEASE_SECS,
+            "p2p-oda",
+        )
+        .ok()?;
     Some(SocketAddr::new(ext_ip, port))
+}
+
+/// UPnP eşlemesini yeniler (kira süresini uzatır).
+pub fn renew_upnp_map(local_addr: SocketAddr) -> bool {
+    try_upnp_map(local_addr).is_some()
+}
+
+/// Kapatırken kendi UDP port eşlememizi router'dan kaldırır.
+pub fn remove_upnp_map(port: u16) -> bool {
+    let opts = igd_next::SearchOptions {
+        timeout: Some(Duration::from_secs(2)),
+        ..Default::default()
+    };
+    let Ok(gateway) = igd_next::search_gateway(opts) else {
+        return false;
+    };
+    gateway
+        .remove_port(igd_next::PortMappingProtocol::UDP, port)
+        .is_ok()
 }
 
 /// Yerel ağda (LAN) diğer p2p-oda düğümlerini otomatik keşfetmek için UDP broadcast ilanı.

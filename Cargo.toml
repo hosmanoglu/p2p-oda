@@ -36,7 +36,7 @@ igd-next = "0.16"
 # Medya (Opus saf Rust backend-mousiki + RNNoise gürültü engelleme + OpenH264 video)
 cpal = "0.18"
 opus2 = { version = "0.4", features = ["bundled", "static"] }
-nnnoiseless = "0.5"
+nnnoiseless = { version = "0.5", default-features = false }
 openh264 = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 nokhwa = { version = "0.10", features = ["input-native"] }

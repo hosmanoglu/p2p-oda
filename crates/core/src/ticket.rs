@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 
 const OFFER_PREFIX: &str = "p2poda1:";
+const MAX_TICKET_CHARS: usize = 16 * 1024;
 const ANSWER_PREFIX: &str = "p2poda-ans1:";
 
 /// Bir peer'ın kimliği ve doğrudan bağlantı adresleri.
@@ -42,14 +43,18 @@ impl PeerTicketInfo {
 pub struct RoomTicket {
     pub room_name: String,
     pub topic_bytes: [u8; 32],
+    /// 32 baytlık rastgele oda sırrı. Bileti olmayan odaya giremez. Bilet = davetiye + anahtar.
+    #[serde(default)]
+    pub room_secret: [u8; 32],
     pub peers: Vec<PeerTicketInfo>,
 }
 
 impl RoomTicket {
-    pub fn new(room_name: String, topic_id: TopicId, creator: PeerTicketInfo) -> Self {
+    pub fn new(room_name: String, topic_id: TopicId, creator: PeerTicketInfo, room_secret: [u8; 32]) -> Self {
         Self {
             room_name,
             topic_bytes: *topic_id.as_bytes(),
+            room_secret,
             peers: vec![creator],
         }
     }
@@ -67,6 +72,9 @@ impl RoomTicket {
     /// Metin biletini çözer.
     pub fn decode(s: &str) -> Result<Self> {
         let trimmed = s.trim();
+        if trimmed.len() > MAX_TICKET_CHARS {
+            bail!("Bilet çok uzun");
+        }
         let payload = trimmed
             .strip_prefix(OFFER_PREFIX)
             .ok_or_else(|| anyhow::anyhow!("Bilet 'p2poda1:' ile başlamalı"))?;
@@ -77,6 +85,12 @@ impl RoomTicket {
         if ticket.peers.is_empty() {
             bail!("Bilette hiç peer bilgisi yok");
         }
+        if ticket.peers.len() > 50 || ticket.peers.iter().any(|p| p.addrs.len() > 32) {
+            bail!("Bilette çok fazla peer veya adres var");
+        }
+        if ticket.room_secret == [0u8; 32] {
+            bail!("Bilette oda sırrı yok (eski sürüm bileti?)");
+        }
         Ok(ticket)
     }
 }
@@ -86,13 +100,17 @@ impl RoomTicket {
 pub struct AnswerTicket {
     pub topic_bytes: [u8; 32],
     pub peer: PeerTicketInfo,
+    /// Yanıt biletinin bu odaya ait olduğunu gösteren sır (offer ile aynı).
+    #[serde(default)]
+    pub room_secret: [u8; 32],
 }
 
 impl AnswerTicket {
-    pub fn new(topic_id: TopicId, peer: PeerTicketInfo) -> Self {
+    pub fn new(topic_id: TopicId, peer: PeerTicketInfo, room_secret: [u8; 32]) -> Self {
         Self {
             topic_bytes: *topic_id.as_bytes(),
             peer,
+            room_secret,
         }
     }
 
@@ -107,13 +125,23 @@ impl AnswerTicket {
 
     pub fn decode(s: &str) -> Result<Self> {
         let trimmed = s.trim();
+        if trimmed.len() > MAX_TICKET_CHARS {
+            bail!("Yanıt bileti çok uzun");
+        }
         let payload = trimmed
             .strip_prefix(ANSWER_PREFIX)
             .ok_or_else(|| anyhow::anyhow!("Yanıt bileti 'p2poda-ans1:' ile başlamalı"))?;
         let bytes = URL_SAFE_NO_PAD
             .decode(payload)
             .context("Yanıt bileti base64 çözülemedi")?;
-        serde_json::from_slice(&bytes).context("Yanıt bileti JSON çözülemedi")
+        let ans: Self = serde_json::from_slice(&bytes).context("Yanıt bileti JSON çözülemedi")?;
+        if ans.peer.addrs.len() > 32 {
+            bail!("Yanıt biletinde çok fazla adres var");
+        }
+        if ans.room_secret == [0u8; 32] {
+            bail!("Yanıt biletinde oda sırrı yok");
+        }
+        Ok(ans)
     }
 }
 
@@ -134,14 +162,14 @@ mod tests {
                 "192.168.1.5:4000".parse().unwrap(),
             ],
         };
-        let offer = RoomTicket::new("TR-NL Odasi".into(), topic, info.clone());
+        let offer = RoomTicket::new("TR-NL Odasi".into(), topic, info.clone(), [9u8; 32]);
         let encoded = offer.encode().unwrap();
         assert!(encoded.starts_with("p2poda1:"));
         let decoded = RoomTicket::decode(&encoded).unwrap();
         assert_eq!(decoded, offer);
         assert_eq!(decoded.peers[0].endpoint_id().unwrap(), id);
 
-        let ans = AnswerTicket::new(topic, info);
+        let ans = AnswerTicket::new(topic, info, [9u8; 32]);
         let ans_enc = ans.encode().unwrap();
         assert!(ans_enc.starts_with("p2poda-ans1:"));
         assert_eq!(AnswerTicket::decode(&ans_enc).unwrap(), ans);

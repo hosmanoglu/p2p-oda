@@ -115,7 +115,11 @@ pub async fn discover_external_ipv4(servers: &[&str], timeout: Duration) -> Opti
             continue;
         }
         let mut buf = [0u8; 512];
-        if let Ok(Ok((n, _))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+        if let Ok(Ok((n, from))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+            // Yalnızca sorguladığımız STUN sunucusundan gelen yanıt kabul edilir.
+            if from != target {
+                continue;
+            }
             if let Ok(mapped) = parse_binding_response(&buf[..n], &tx_id) {
                 return Some(mapped);
             }

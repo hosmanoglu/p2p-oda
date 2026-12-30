@@ -130,6 +130,10 @@ impl VideoCodec for SimulcastH264Codec {
             return Ok(None);
         };
         let (w, h) = yuv.dimensions();
+        // Bozuk/kötü niyetli akışın dev kare ayırmasını engelle.
+        if w == 0 || h == 0 || w > 1920 || h > 1920 {
+            anyhow::bail!("Video karesi boyut sınırını aşıyor: {w}x{h}");
+        }
         let mut rgba = vec![0u8; w * h * 4];
         yuv.write_rgba8(&mut rgba);
         Ok(Some(VideoFrame {
@@ -295,6 +299,9 @@ impl VideoCodec for SimulcastJpegCodec {
             .context("JPEG çözme hatası")?
             .to_rgba8();
         let (width, height) = img.dimensions();
+        if width == 0 || height == 0 || width > 1920 || height > 1920 {
+            anyhow::bail!("JPEG karesi boyut sınırını aşıyor: {width}x{height}");
+        }
         Ok(Some(VideoFrame {
             width,
             height,
@@ -350,5 +357,20 @@ mod tests {
         assert_eq!((w, h), (160, 90));
         let dec = codec.decode(&bytes).unwrap().unwrap();
         assert_eq!((dec.width, dec.height), (160, 90));
+    }
+}
+
+#[cfg(test)]
+mod garbage_tests {
+    use super::*;
+
+    #[test]
+    fn h264_decoder_rejects_garbage_without_panic() {
+        let mut codec = SimulcastH264Codec::new().unwrap();
+        for junk in [b"".as_slice(), &[0x00, 0x00, 0x00, 0x01, 0xff], &[0x55; 128], &[0xff; 512]] {
+            let _ = codec.decode(junk);
+        }
+        let mut jpeg = SimulcastJpegCodec;
+        let _ = jpeg.decode(&[0xff, 0xd8, 0xff, 0x00, 1, 2, 3]);
     }
 }

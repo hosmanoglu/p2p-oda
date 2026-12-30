@@ -5,15 +5,20 @@
 //! - iroh-gossip ile yazışma, varlık ve dosya ilanlarını dağıtır.
 //! - Doğrudan QUIC ALPN'leri ile BLAKE3 doğrulamalı dosya ve düşük gecikmeli medya taşır.
 
+use crate::auth::{
+    AUTH_ALPN, AUTH_TIMEOUT, client_handshake, generate_room_secret, open_gossip,
+    seal_gossip, server_handshake,
+};
 use crate::discovery::{
     ConnectionKind, DiscoveryReport, LanBeacon, classify_socket_addr, discover_local_addresses,
-    send_lan_beacon,
+    remove_upnp_map, renew_upnp_map, send_lan_beacon,
 };
 use crate::protocol::{
     FILE_ALPN, FileOffer, FileRequest, FileResponseHeader, GossipMessage, MEDIA_ALPN, MediaPacket,
     VideoLayer,
 };
 use crate::router::{PeerState, RoomRouter};
+use crate::safe_path::{safe_file_name, unique_destination};
 use crate::ticket::{AnswerTicket, PeerTicketInfo, RoomTicket};
 
 use anyhow::{Context, Result, bail};
@@ -24,7 +29,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId, RelayMode, TransportAddr};
 use iroh_gossip::{Event as GossipEvent, GossipSender};
 use iroh_gossip::{Gossip, TopicId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex as StdMutex;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -32,6 +38,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock, broadcast};
+
+/// İndirilebilecek en büyük dosya (2 GiB).
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Dosya yanıt başlığı için üst sınır.
+const MAX_FILE_HEADER_BYTES: usize = 16 * 1024;
+/// Tek bir medya paketi için üst sınır (2 MiB).
+const MAX_MEDIA_PACKET_BYTES: usize = 2 * 1024 * 1024;
+/// Peer başına saniyede kabul edilen en fazla medya paketi.
+const MAX_MEDIA_PACKETS_PER_SEC: u32 = 200;
+/// Sohbet mesajı karakter sınırı.
+const MAX_CHAT_CHARS: usize = 4000;
 
 /// Düğüm yapılandırması.
 #[derive(Debug, Clone)]
@@ -91,6 +108,82 @@ pub enum RoomEvent {
     SystemNotice(String),
 }
 
+/// Oda erişim denetimi: oda sırrı ve sırrı kanıtlamış (yetkili) peer'lar.
+#[derive(Debug, Clone, Default)]
+struct AccessControl {
+    secret: Arc<RwLock<Option<[u8; 32]>>>,
+    authorized: Arc<RwLock<HashSet<String>>>,
+}
+
+impl AccessControl {
+    async fn is_authorized(&self, peer: &EndpointId) -> bool {
+        self.authorized.read().await.contains(&peer.to_string())
+    }
+}
+
+/// Kimlik doğrulama el sıkışmasını (/p2p-oda/auth/1) karşılayan işleyici.
+#[derive(Debug, Clone)]
+struct AuthProtocolHandler {
+    access: AccessControl,
+    my_id: [u8; 32],
+}
+
+impl ProtocolHandler for AuthProtocolHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let remote = conn.remote_id();
+        let Some(secret) = *self.access.secret.read().await else {
+            conn.close(1u32.into(), b"no room");
+            return Ok(());
+        };
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            return Ok(());
+        };
+        let res = tokio::time::timeout(
+            AUTH_TIMEOUT,
+            server_handshake(&mut send, &mut recv, &secret, remote.as_bytes(), &self.my_id),
+        )
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                self.access
+                    .authorized
+                    .write()
+                    .await
+                    .insert(remote.to_string());
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            }
+            _ => {
+                conn.close(1u32.into(), b"unauthorized");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Gossip bağlantılarını yalnızca oda sırrını kanıtlamış peer'lara açar.
+/// Yetkisiz bağlantı kısa süre beklenir (el sıkışma yarışı), sonra kapatılır.
+#[derive(Debug, Clone)]
+struct GuardedGossip {
+    inner: Gossip,
+    access: AccessControl,
+}
+
+impl ProtocolHandler for GuardedGossip {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let remote = conn.remote_id();
+        let deadline = std::time::Instant::now() + AUTH_TIMEOUT;
+        while !self.access.is_authorized(&remote).await {
+            if std::time::Instant::now() >= deadline {
+                conn.close(1u32.into(), b"unauthorized");
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        self.inner.accept(conn).await
+    }
+}
+
 /// Paylaşılan lokal dosyaların kaydı (file_id -> yerel dosya yolu + BLAKE3).
 #[derive(Debug, Clone)]
 struct SharedFile {
@@ -103,10 +196,16 @@ struct SharedFile {
 #[derive(Debug, Clone)]
 struct FileProtocolHandler {
     shared_files: Arc<RwLock<HashMap<String, SharedFile>>>,
+    access: AccessControl,
 }
 
 impl ProtocolHandler for FileProtocolHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        // Yetkisiz peer (oda sırrını kanıtlamamış) dosya çekemez.
+        if !self.access.is_authorized(&conn.remote_id()).await {
+            conn.close(1u32.into(), b"unauthorized");
+            return Ok(());
+        }
         let shared = self.shared_files.clone();
         let (mut send, mut recv) = conn
             .accept_bi()
@@ -178,21 +277,47 @@ impl ProtocolHandler for FileProtocolHandler {
 #[derive(Debug, Clone)]
 struct MediaProtocolHandler {
     events_tx: broadcast::Sender<RoomEvent>,
+    access: AccessControl,
 }
 
 impl ProtocolHandler for MediaProtocolHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let remote = conn.remote_id();
+        // Yetkisiz peer medya gönderemez.
+        if !self.access.is_authorized(&remote).await {
+            conn.close(1u32.into(), b"unauthorized");
+            return Ok(());
+        }
+        let remote_str = remote.to_string();
+        let mut window_start = std::time::Instant::now();
+        let mut window_count = 0u32;
         loop {
             let Ok(mut recv) = conn.accept_uni().await else {
                 break;
             };
-            // En fazla 2 MB medya karesi
-            if let Ok(bytes) = recv.read_to_end(2 * 1024 * 1024).await {
-                if let Ok(pkt) = serde_json::from_slice::<MediaPacket>(&bytes) {
-                    let _ = self.events_tx.send(RoomEvent::MediaReceived(pkt));
+            if !self.access.is_authorized(&remote).await {
+                break;
+            }
+            if window_start.elapsed() >= std::time::Duration::from_secs(1) {
+                window_start = std::time::Instant::now();
+                window_count = 0;
+            }
+            window_count += 1;
+            let Ok(bytes) = recv.read_to_end(MAX_MEDIA_PACKET_BYTES).await else {
+                continue;
+            };
+            if window_count > MAX_MEDIA_PACKETS_PER_SEC {
+                continue; // hız sınırı: fazla paketleri at
+            }
+            if let Ok(pkt) = serde_json::from_slice::<MediaPacket>(&bytes) {
+                // Gönderen kimliği bağlantının doğrulanmış kimliğiyle aynı olmalı (taklit yok).
+                if pkt.sender_id != remote_str {
+                    continue;
                 }
+                let _ = self.events_tx.send(RoomEvent::MediaReceived(pkt));
             }
         }
+        conn.close(0u32.into(), b"bye");
         Ok(())
     }
 }
@@ -212,6 +337,21 @@ pub struct RoomNode {
     pub room_router: Arc<RwLock<RoomRouter>>,
     peer_kinds: Arc<RwLock<HashMap<String, ConnectionKind>>>,
     events_tx: broadcast::Sender<RoomEvent>,
+    access: AccessControl,
+    room_secret: Arc<RwLock<Option<[u8; 32]>>>,
+    /// UPnP ile eşlediğimiz kendi UDP portumuz (kapatırken kaldırılır).
+    upnp_port: StdMutex<Option<u16>>,
+    upnp_local: StdMutex<Option<SocketAddr>>,
+}
+
+impl Drop for RoomNode {
+    fn drop(&mut self) {
+        // Uygulama kapanırken router'daki port eşlemesini kaldır.
+        let port = self.upnp_port.lock().ok().and_then(|mut g| g.take());
+        if let Some(port) = port {
+            let _ = std::thread::spawn(move || remove_upnp_map(port)).join();
+        }
+    }
 }
 
 impl RoomNode {
@@ -252,22 +392,50 @@ impl RoomNode {
 
         let (events_tx, _) = broadcast::channel(256);
         let shared_files = Arc::new(RwLock::new(HashMap::new()));
+        let access = AccessControl::default();
 
-        let gossip = Gossip::builder().spawn(endpoint.clone());
+        // Varsayılan 4 KiB yerine 64 KiB: şifreli sohbet/ilan sığar, sınırsız değildir.
+        let gossip = Gossip::builder()
+            .max_message_size(64 * 1024)
+            .spawn(endpoint.clone());
         let file_handler = FileProtocolHandler {
             shared_files: shared_files.clone(),
+            access: access.clone(),
         };
         let media_handler = MediaProtocolHandler {
             events_tx: events_tx.clone(),
+            access: access.clone(),
+        };
+        let auth_handler = AuthProtocolHandler {
+            access: access.clone(),
+            my_id: *endpoint.id().as_bytes(),
         };
 
         let router = Router::builder(endpoint.clone())
-            .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(
+                iroh_gossip::ALPN,
+                GuardedGossip {
+                    inner: gossip.clone(),
+                    access: access.clone(),
+                },
+            )
+            .accept(AUTH_ALPN, auth_handler)
             .accept(FILE_ALPN, file_handler)
             .accept(MEDIA_ALPN, media_handler)
             .spawn();
 
-        Ok(Arc::new(Self {
+        // UPnP eşlemesi yapıldıysa portu hatırla ve kira süresini yenile.
+        let upnp_port = discovery.upnp_ipv4.map(|a| a.port());
+        let upnp_local = match (upnp_port, v4_port) {
+            (Some(_), Some(p)) => discovery
+                .lan_addrs
+                .iter()
+                .find(|a| a.is_ipv4() && !a.ip().is_loopback())
+                .map(|a| SocketAddr::new(a.ip(), p)),
+            _ => None,
+        };
+
+        let node_arc = Arc::new(Self {
             config,
             endpoint,
             memory_lookup,
@@ -281,7 +449,29 @@ impl RoomNode {
             room_router: Arc::new(RwLock::new(RoomRouter::new())),
             peer_kinds: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
-        }))
+            access: access.clone(),
+            room_secret: access.secret.clone(),
+            upnp_port: StdMutex::new(upnp_port),
+            upnp_local: StdMutex::new(upnp_local),
+        });
+        if upnp_port.is_some() {
+            let weak = Arc::downgrade(&node_arc);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        (crate::discovery::UPNP_LEASE_SECS / 2) as u64,
+                    ))
+                    .await;
+                    let Some(node) = weak.upgrade() else { break };
+                    let local = node.upnp_local.lock().ok().and_then(|g| *g);
+                    let active = node.upnp_port.lock().ok().map(|g| g.is_some()).unwrap_or(false);
+                    if let (Some(local), true) = (local, active) {
+                        let _ = tokio::task::spawn_blocking(move || renew_upnp_map(local)).await;
+                    }
+                }
+            });
+        }
+        Ok(node_arc)
     }
 
     pub fn endpoint_id(&self) -> EndpointId {
@@ -315,13 +505,15 @@ impl RoomNode {
         let mut topic_bytes = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut topic_bytes);
         let topic_id = TopicId::from_bytes(topic_bytes);
+        let secret = generate_room_secret();
+        *self.room_secret.write().await = Some(secret);
 
         *self.topic_id.write().await = Some(topic_id);
         *self.room_name.write().await = room_name.clone();
 
         self.start_gossip_loop(topic_id, vec![]).await?;
 
-        let ticket = RoomTicket::new(room_name, topic_id, self.local_peer_info());
+        let ticket = RoomTicket::new(room_name, topic_id, self.local_peer_info(), secret);
         if self.config.enable_lan_discovery {
             self.broadcast_lan_beacon(topic_id).await;
         }
@@ -331,6 +523,10 @@ impl RoomNode {
     /// Oda Bileti (Offer) ile mevcut bir odaya katılır ve eşzamanlı hole punch için
     /// karşıya gönderilebilecek Yanıt Bileti (Answer) döndürür.
     pub async fn join_room(self: &Arc<Self>, ticket: &RoomTicket) -> Result<AnswerTicket> {
+        if ticket.room_secret == [0u8; 32] {
+            bail!("Bilette oda sırrı yok");
+        }
+        *self.room_secret.write().await = Some(ticket.room_secret);
         let topic_id = ticket.topic_id();
         *self.topic_id.write().await = Some(topic_id);
         *self.room_name.write().await = ticket.room_name.clone();
@@ -351,6 +547,12 @@ impl RoomNode {
             bootstrap_ids.push(p.endpoint_id()?);
         }
 
+        // Oda sırrını bildiğimizi kanıtla. Bağlantı henüz kurulamadıysa (yanıt bileti gerekebilir)
+        // sonra tekrar denenir; yetkisizken dosya/medya zaten kabul edilmez.
+        for id in &bootstrap_ids {
+            let _ = self.ensure_authorized(*id).await;
+        }
+
         self.start_gossip_loop(topic_id, bootstrap_ids).await?;
         let _ = self.announce_self(false, false, false).await;
 
@@ -358,11 +560,16 @@ impl RoomNode {
             self.broadcast_lan_beacon(topic_id).await;
         }
 
-        Ok(AnswerTicket::new(topic_id, self.local_peer_info()))
+        Ok(AnswerTicket::new(topic_id, self.local_peer_info(), ticket.room_secret))
     }
 
     /// Karşı taraftan gelen Yanıt Biletini (Answer) ekleyerek eşzamanlı bağlantı / hole punch başlatır.
     pub async fn apply_answer_ticket(&self, answer: &AnswerTicket) -> Result<()> {
+        // Yanıt bileti bu odaya ait olmalı (aynı oda sırrı).
+        match *self.room_secret.read().await {
+            Some(secret) if secret == answer.room_secret => {}
+            _ => bail!("Yanıt bileti bu odaya ait değil (oda sırrı uyuşmuyor)"),
+        }
         let addr = answer.peer.to_endpoint_addr()?;
         let peer_id = answer.peer.endpoint_id()?;
         let kind = answer
@@ -377,6 +584,8 @@ impl RoomNode {
             .insert(answer.peer.endpoint_id.clone(), kind);
         self.memory_lookup.add_endpoint_info(addr);
 
+        // Önce oda sırrını kanıtla; aksi halde karşı taraf gossip bağlantısını kapatır.
+        let _ = self.ensure_authorized(peer_id).await;
         if let Some(sender) = self.gossip_sender.lock().await.as_ref() {
             sender
                 .join_peers(vec![peer_id])
@@ -443,8 +652,14 @@ impl RoomNode {
                         });
                     }
                     Ok(GossipEvent::Received(msg)) => {
-                        if let Ok(gmsg) = serde_json::from_slice::<GossipMessage>(&msg.content) {
-                            node.handle_gossip_message(gmsg).await;
+                        // Yalnızca oda sırrıyla imzalanmış mesajlar kabul edilir.
+                        let secret = *node.room_secret.read().await;
+                        if let Some(secret) = secret {
+                            if let Some(body) = open_gossip(&secret, &msg.content) {
+                                if let Ok(gmsg) = serde_json::from_slice::<GossipMessage>(&body) {
+                                    node.handle_gossip_message(gmsg).await;
+                                }
+                            }
                         }
                     }
                     Ok(GossipEvent::Lagged) => {
@@ -520,7 +735,12 @@ impl RoomNode {
                     kind,
                 });
             }
-            GossipMessage::FileOffer(offer) => {
+            GossipMessage::FileOffer(mut offer) => {
+                // İlan edilen ad güvenilmez: yalnızca güvenli dosya adı gösterilir/kaydedilir.
+                offer.name = safe_file_name(&offer.name);
+                if offer.size > MAX_FILE_BYTES {
+                    return;
+                }
                 let _ = self.events_tx.send(RoomEvent::FileOffered(offer));
             }
             GossipMessage::Subscribe {
@@ -553,7 +773,10 @@ impl RoomNode {
     }
 
     async fn broadcast_gossip(&self, msg: &GossipMessage) -> Result<()> {
-        let bytes = serde_json::to_vec(msg)?;
+        let Some(secret) = *self.room_secret.read().await else {
+            bail!("Henüz bir odaya bağlı değilsiniz");
+        };
+        let bytes = seal_gossip(&secret, &serde_json::to_vec(msg)?);
         let guard = self.gossip_sender.lock().await;
         let sender = guard
             .as_ref()
@@ -567,6 +790,7 @@ impl RoomNode {
 
     /// Odaya yazışma mesajı gönderir.
     pub async fn send_chat(&self, text: String) -> Result<()> {
+        let text: String = text.chars().take(MAX_CHAT_CHARS).collect();
         let msg = GossipMessage::Chat {
             sender_id: self.endpoint.id().to_string(),
             sender_name: self.config.display_name.clone(),
@@ -630,6 +854,10 @@ impl RoomNode {
         })
         .await??;
 
+        if size > MAX_FILE_BYTES {
+            bail!("Dosya çok büyük (en fazla 2 GiB)");
+        }
+        let name = safe_file_name(&name);
         let file_id = format!("{}-{}", &blake3_hex[..12], now_ms());
         self.shared_files.write().await.insert(
             file_id.clone(),
@@ -656,6 +884,10 @@ impl RoomNode {
     /// İlan edilen bir dosyayı doğrudan QUIC akışı (/p2p-oda/file/1) ile indirir ve BLAKE3 doğrular.
     pub async fn download_file(&self, offer: &FileOffer, dest_path: &Path) -> Result<u64> {
         let seeder = EndpointId::from_str(&offer.seeder_id)?;
+        // Karşı tarafa oda üyesi olduğumuzu kanıtla (ve onun da üye olduğunu doğrula).
+        self.ensure_authorized(seeder)
+            .await
+            .context("Dosya göndericisiyle oda üyeliği doğrulanamadı")?;
         let conn = self
             .endpoint
             .connect(seeder, FILE_ALPN)
@@ -672,14 +904,22 @@ impl RoomNode {
         let mut len_buf = [0u8; 4];
         recv.read_exact(&mut len_buf).await?;
         let header_len = u32::from_be_bytes(len_buf) as usize;
+        if header_len > MAX_FILE_HEADER_BYTES {
+            bail!("Dosya yanıt başlığı çok büyük");
+        }
         let mut header_buf = vec![0u8; header_len];
         recv.read_exact(&mut header_buf).await?;
         let header: FileResponseHeader = serde_json::from_slice(&header_buf)?;
         if !header.found {
             bail!("Gönderici dosyayı artık paylaşmıyor");
         }
+        if header.size > MAX_FILE_BYTES || offer.size > MAX_FILE_BYTES {
+            bail!("Dosya çok büyük (en fazla 2 GiB)");
+        }
 
-        let mut out_file = tokio::fs::File::create(dest_path).await?;
+        // Üzerine yazma: hedef varsa "ad (1).uzanti" kullanılır.
+        let final_path = unique_destination(dest_path);
+        let mut out_file = tokio::fs::File::create(&final_path).await?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
@@ -687,6 +927,11 @@ impl RoomNode {
         loop {
             match recv.read(&mut buf).await? {
                 Some(n) if n > 0 => {
+                    if total + n as u64 > header.size {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                        bail!("Gönderici ilan edilenden fazla veri gönderdi");
+                    }
                     out_file.write_all(&buf[..n]).await?;
                     hasher.update(&buf[..n]);
                     total += n as u64;
@@ -697,7 +942,8 @@ impl RoomNode {
         out_file.flush().await?;
 
         let actual_hex = hasher.finalize().to_hex().to_string();
-        if actual_hex != header.blake3_hex {
+        if actual_hex != header.blake3_hex || total != header.size {
+            let _ = tokio::fs::remove_file(&final_path).await;
             bail!(
                 "BLAKE3 bütünlük doğrulaması başarısız! Beklenen: {}, Gelen: {}",
                 header.blake3_hex,
@@ -707,7 +953,7 @@ impl RoomNode {
 
         let _ = self.events_tx.send(RoomEvent::FileDownloaded {
             file_id: offer.file_id.clone(),
-            saved_path: dest_path.to_path_buf(),
+            saved_path: final_path.clone(),
             bytes: total,
         });
         Ok(total)
@@ -725,6 +971,9 @@ impl RoomNode {
             if eid == self.endpoint.id() {
                 continue;
             }
+            if self.ensure_authorized(eid).await.is_err() {
+                continue;
+            }
             if let Ok(conn) = self.endpoint.connect(eid, MEDIA_ALPN).await {
                 if let Ok(mut send) = conn.open_uni().await {
                     let _ = send.write_all(&bytes).await;
@@ -736,7 +985,46 @@ impl RoomNode {
 
     /// Düğümü temiz bir şekilde kapatır.
     pub async fn shutdown(&self) -> Result<()> {
+        self.release_upnp().await;
         self.router.shutdown().await?;
+        Ok(())
+    }
+
+    /// Router'daki UPnP port eşlememizi kaldırır.
+    pub async fn release_upnp(&self) {
+        let port = self.upnp_port.lock().ok().and_then(|mut g| g.take());
+        if let Some(port) = port {
+            let _ = tokio::task::spawn_blocking(move || remove_upnp_map(port)).await;
+        }
+    }
+
+    /// Karşı peer ile oda sırrı el sıkışması yapar; başarılıysa iki taraf da birbirini yetkili sayar.
+    pub async fn ensure_authorized(&self, peer: EndpointId) -> Result<()> {
+        if self.access.is_authorized(&peer).await {
+            return Ok(());
+        }
+        let Some(secret) = *self.room_secret.read().await else {
+            bail!("Henüz bir odaya bağlı değilsiniz");
+        };
+        let conn = tokio::time::timeout(AUTH_TIMEOUT, self.endpoint.connect(peer, AUTH_ALPN))
+            .await
+            .context("Kimlik doğrulama bağlantısı zaman aşımı")?
+            .context("Kimlik doğrulama bağlantısı kurulamadı")?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let my_id = *self.endpoint.id().as_bytes();
+        let peer_id = *peer.as_bytes();
+        tokio::time::timeout(
+            AUTH_TIMEOUT,
+            client_handshake(&mut send, &mut recv, &secret, &my_id, &peer_id),
+        )
+        .await
+        .context("Kimlik doğrulama zaman aşımı")??;
+        let _ = send.finish();
+        self.access
+            .authorized
+            .write()
+            .await
+            .insert(peer.to_string());
         Ok(())
     }
 }
@@ -834,5 +1122,127 @@ mod tests {
         let _ = tokio::fs::remove_file(&dst_path).await;
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_peer_cannot_fetch_file_or_send_media() {
+        let cfg = |name: &str| NodeConfig {
+            display_name: name.into(),
+            enable_upnp: false,
+            enable_stun: false,
+            enable_lan_discovery: false,
+        };
+        let host = RoomNode::start(cfg("Host")).await.unwrap();
+        let attacker = RoomNode::start(cfg("Saldirgan")).await.unwrap();
+        let _ticket = host.create_room("Gizli".into()).await.unwrap();
+
+        let src = std::env::temp_dir().join("p2p_oda_auth_src.txt");
+        tokio::fs::write(&src, b"gizli dosya").await.unwrap();
+        let offer = host.share_file(&src).await.unwrap();
+
+        attacker.memory_lookup.add_endpoint_info(host.endpoint.addr());
+
+        // Dosya: yetkisiz bağlantı kapatılır, içerik gelmez.
+        let file_conn = attacker
+            .endpoint
+            .connect(host.endpoint.id(), FILE_ALPN)
+            .await;
+        let mut leaked = false;
+        if let Ok(conn) = file_conn {
+            if let Ok((mut send, mut recv)) = conn.open_bi().await {
+                let req = serde_json::to_vec(&FileRequest {
+                    file_id: offer.file_id.clone(),
+                })
+                .unwrap();
+                let _ = send.write_all(&req).await;
+                let _ = send.finish();
+                if let Ok(Ok(bytes)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    recv.read_to_end(64 * 1024),
+                )
+                .await
+                {
+                    leaked = bytes.windows(5).any(|w| w == b"gizli");
+                }
+            }
+        }
+        assert!(!leaked, "yetkisiz peer dosya içeriği aldı");
+
+        // Medya: yetkisiz paket uygulamaya ulaşmamalı.
+        let mut ev = host.subscribe_events();
+        if let Ok(conn) = attacker
+            .endpoint
+            .connect(host.endpoint.id(), MEDIA_ALPN)
+            .await
+        {
+            if let Ok(mut send) = conn.open_uni().await {
+                let pkt = MediaPacket {
+                    sender_id: attacker.endpoint.id().to_string(),
+                    sender_name: "Saldirgan".into(),
+                    kind: crate::protocol::MediaKind::AudioOpus,
+                    seq: 1,
+                    width: 0,
+                    height: 0,
+                    payload: vec![1, 2, 3],
+                };
+                let _ = send.write_all(&serde_json::to_vec(&pkt).unwrap()).await;
+                let _ = send.finish();
+            }
+        }
+        let media = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(RoomEvent::MediaReceived(_)) = ev.recv().await {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(media.is_err(), "yetkisiz medya kabul edildi");
+
+        // Gossip: yetkisiz bağlantı yetki beklemesinden sonra kapanır.
+        if let Ok(conn) = attacker
+            .endpoint
+            .connect(host.endpoint.id(), iroh_gossip::ALPN)
+            .await
+        {
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed()).await;
+            assert!(closed.is_ok(), "yetkisiz gossip bağlantısı kapatılmadı");
+        }
+
+        let _ = tokio::fs::remove_file(&src).await;
+        host.shutdown().await.unwrap();
+        attacker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_does_not_overwrite_existing_file() {
+        let cfg = |name: &str| NodeConfig {
+            display_name: name.into(),
+            enable_upnp: false,
+            enable_stun: false,
+            enable_lan_discovery: false,
+        };
+        let a = RoomNode::start(cfg("A")).await.unwrap();
+        let b = RoomNode::start(cfg("B")).await.unwrap();
+        let ticket = a.create_room("Dosya".into()).await.unwrap();
+        let answer = b.join_room(&ticket).await.unwrap();
+        let _ = a.apply_answer_ticket(&answer).await;
+
+        let src = std::env::temp_dir().join("p2p_oda_overwrite_src.txt");
+        let dst = std::env::temp_dir().join("p2p_oda_overwrite_dst.txt");
+        tokio::fs::write(&src, b"yeni").await.unwrap();
+        tokio::fs::write(&dst, b"eski").await.unwrap();
+        let offer = a.share_file(&src).await.unwrap();
+        let n = b.download_file(&offer, &dst).await.unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"eski");
+        let alt = std::env::temp_dir().join("p2p_oda_overwrite_dst (1).txt");
+        assert_eq!(tokio::fs::read(&alt).await.unwrap(), b"yeni");
+
+        let _ = tokio::fs::remove_file(&src).await;
+        let _ = tokio::fs::remove_file(&dst).await;
+        let _ = tokio::fs::remove_file(&alt).await;
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 }

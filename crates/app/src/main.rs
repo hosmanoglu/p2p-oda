@@ -8,6 +8,7 @@ use p2p_oda_core::discovery::ConnectionKind;
 use p2p_oda_core::node::{NodeConfig, RoomEvent, RoomNode};
 use p2p_oda_core::protocol::{FileOffer, MediaKind, MediaPacket, VideoLayer};
 use p2p_oda_core::router::{MAX_ACTIVE_SCREEN, MAX_ACTIVE_VIDEO};
+use p2p_oda_core::safe_path::safe_file_name;
 use p2p_oda_core::ticket::{AnswerTicket, RoomTicket};
 use p2p_oda_media::audio::{AudioInput, AudioOutput, EncodedAudioFrame};
 use p2p_oda_media::camera::CameraCapture;
@@ -699,7 +700,7 @@ impl eframe::App for P2pOdaApp {
                         ui.small(format!("{} ({} B)", offer.name, offer.size));
                         if ui.small_button("İndir").clicked() {
                             if let Some(dest) = rfd::FileDialog::new()
-                                .set_file_name(&offer.name)
+                                .set_file_name(safe_file_name(&offer.name))
                                 .save_file()
                             {
                                 if let Some(node) = self.node.clone() {

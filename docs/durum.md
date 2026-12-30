@@ -31,3 +31,5 @@
   - `cargo test --workspace`: **12/12 test geçti**.
 
 - **Donanım video (macOS VideoToolbox):** `videotoolbox 0.23` ile H.264 donanım kodlayıcı + çözücü eklendi, `AdaptiveH264Codec` ile `VideoCodec` trait'ine bağlandı (hata/Windows -> openh264). Çapraz uyumluluk iki yönde test edildi. Release ölçümde kodlama CPU'su ~10 kat düştü.
+
+- **Güvenlik taraması:** Oda sırrı el sıkışması, gossip şifreleme, dosya adı temizliği, UPnP kaldırma/yenileme eklendi. Ayrıntı `docs/guvenlik.md`.
