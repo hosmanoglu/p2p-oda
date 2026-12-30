@@ -1,10 +1,20 @@
 name: Build macOS (.app) & Windows (.exe)
 
+# main'e her push'ta derler ve "latest" adlı ön-sürüm (pre-release) olarak yayınlar.
+# "v1.0" gibi bir etiket push'lanırsa kalıcı, numaralı bir sürüm oluşturur.
 on:
   workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+
+# Üst üste push'larda eski derlemeyi iptal eder, dakika kotasını korur.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -15,17 +25,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
       - name: Verify CMake (for bundled static libopus)
         run: cmake --version
       - name: Build Windows Release (Opus + RNNoise + OpenH264)
         run: cargo build --release --target x86_64-pc-windows-msvc --bin p2p-oda --bin p2p-oda-cli
-      - name: Upload Windows Binaries
-        uses: actions/upload-artifact@v4
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path target/x86_64-pc-windows-msvc/release/p2p-oda.exe,target/x86_64-pc-windows-msvc/release/p2p-oda-cli.exe -DestinationPath p2p-oda-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
         with:
           name: p2p-oda-windows-x86_64
-          path: |
-            target/x86_64-pc-windows-msvc/release/p2p-oda.exe
-            target/x86_64-pc-windows-msvc/release/p2p-oda-cli.exe
+          path: p2p-oda-windows-x86_64.zip
 
   build-macos-arm64:
     name: macOS Apple Silicon (.app)
@@ -35,6 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
       - name: Ensure CMake (for bundled static libopus)
         run: command -v cmake || brew install cmake
       - name: Build macOS Release & Bundle .app
@@ -44,8 +56,31 @@ jobs:
           cp target/aarch64-apple-darwin/release/p2p-oda target/release/p2p-oda
           chmod +x scripts/bundle-mac.sh
           ./scripts/bundle-mac.sh
-      - name: Upload macOS App Bundle
-        uses: actions/upload-artifact@v4
+      - name: Zip (.app izinlerini koruyarak)
+        run: ditto -c -k --keepParent dist/p2p-oda.app p2p-oda-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
         with:
           name: p2p-oda-macos-arm64
-          path: dist/p2p-oda.app
+          path: p2p-oda-macos-arm64.zip
+
+  release:
+    name: GitHub Release
+    needs: [build-windows, build-macos-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            gh release create "$GITHUB_REF_NAME" *.zip --title "$GITHUB_REF_NAME" --generate-notes
+          else
+            # Kayan "latest" ön-sürümü: eskisini kaldırıp güncel commit'le yeniden oluşturur.
+            gh release delete latest --cleanup-tag -y || true
+            gh release create latest *.zip --target "$GITHUB_SHA" --prerelease \
+              --title "Son derleme (main)" --notes "main dalındaki son commit: $GITHUB_SHA"
+          fi
