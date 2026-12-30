@@ -34,3 +34,16 @@ tokio::spawn(async move {
 
 ## 5. `Arc<RwLock<T>>` ve `broadcast` Kanalı
 Birden fazla async görevin aynı veriyi güvenle paylaşması için `Arc` (Atomic Reference Counting — paylaşımlı sahiplik) ve `RwLock` (aynı anda çoklu okuma, tekil yazma kilidi) birlikte kullanılır. `tokio::sync::broadcast` ise ağdan gelen olayları hem CLI hem GUI'ye kopyasız haber vermek için kullanılır.
+
+## 6. `trait` (Arayüz / Soyutlama)
+Rust'ta kalıtım (inheritance) yerine **trait** kullanılır. Bir trait, farklı yapıların ortak davranış sözleşmesini tanımlar.
+```rust
+pub trait AudioCodec: Send + Sync {
+    fn encode(&self, pcm: &[i16]) -> Vec<u8>;
+    fn decode(&self, encoded: &[u8]) -> Vec<i16>;
+}
+```
+Bu sayede bugün saf Rust `ImaAdpcmCodec` kullanırken yarın tek satır değiştirmeden Opus codec'i takabiliyoruz.
+
+## 7. `Drop` Trait'i ve RAII (Otomatik Kaynak Temizliği)
+Bir yapı kapsam dışına çıktığında Rust onun `drop(&mut self)` metodunu otomatik çağırır. `CameraCapture` ve `ScreenCapture` kapandığında arka plan iş parçacıkları ve donanım akışları sızıntı olmadan otomatik durur.

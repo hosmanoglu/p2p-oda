@@ -9,3 +9,8 @@
   - Doğrudan QUIC (`/p2p-oda/file/1`) ile BLAKE3 doğrulamalı dosya aktarımı tamamlandı.
   - 50 kişilik `RoomRouter` (max 4 aktif video, 1 ekran, abonelik + Peer Forwarder ağacı) eklendi.
   - `cargo test -p p2p-oda-core`: **6/6 test geçti** (gerçek 2-peer sunucusuz bağlantı + yazışma + dosya aktarımı dahil).
+
+- **Aşama c, d, e (Medya — `p2p-oda-media`)**:
+  - `cpal 0.18` ile mikrofon/hoparlör motoru + RMS tabanlı VAD (sessizlikte 0 paket) + 4:1 sıkıştırmalı saf Rust 16 kHz IMA-ADPCM (~65 kbps) ses codec'i yazıldı.
+  - `nokhwa 0.10` ile canlı kamera yakalayıcı (`CameraCapture`), `xcap 0.11` ile ekran yakalayıcı (`ScreenCapture`) ve iki katmanlı Simulcast (`Thumbnail` 160x90 + `Active` 640x360/1280x720) video codec'i yazıldı.
+  - `cargo test -p p2p-oda-media`: **3/3 test geçti**.
