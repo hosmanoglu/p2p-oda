@@ -1,11 +1,11 @@
 name: Build macOS (.app) & Windows (.exe)
 
-# main'e her push'ta derler ve "latest" adlı ön-sürüm (pre-release) olarak yayınlar.
-# "v1.0" gibi bir etiket push'lanırsa kalıcı, numaralı bir sürüm oluşturur.
+# Sadece "v0.2.0" gibi bir sürüm etiketi push'lanınca derler ve GitHub Release oluşturur.
+# Etiket, Cargo.toml'daki [workspace.package] version ile aynı olmalı.
+# Elle başlatılırsa (workflow_dispatch) sadece derler, Release açmaz.
 on:
   workflow_dispatch:
   push:
-    branches: [main]
     tags: ["v*"]
 
 # Üst üste push'larda eski derlemeyi iptal eder, dakika kotasını korur.
@@ -66,21 +66,21 @@ jobs:
   release:
     name: GitHub Release
     needs: [build-windows, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Etiket Cargo.toml sürümüyle aynı mı?
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Etiket $GITHUB_REF_NAME ama Cargo.toml v$v"; exit 1; }
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+          path: out
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            gh release create "$GITHUB_REF_NAME" *.zip --title "$GITHUB_REF_NAME" --generate-notes
-          else
-            # Kayan "latest" ön-sürümü: eskisini kaldırıp güncel commit'le yeniden oluşturur.
-            gh release delete latest --cleanup-tag -y || true
-            gh release create latest *.zip --target "$GITHUB_SHA" --prerelease \
-              --title "Son derleme (main)" --notes "main dalındaki son commit: $GITHUB_SHA"
-          fi
+          gh release create "$GITHUB_REF_NAME" out/*.zip --title "$GITHUB_REF_NAME" --generate-notes
