@@ -20,3 +20,4 @@ iroh.workspace = true
 iroh-gossip.workspace = true
 if-addrs.workspace = true
 igd-next.workspace = true
+dirs = "6"

@@ -25,6 +25,8 @@ async fn main() -> Result<()> {
     let mut ticket_str: Option<String> = None;
     let mut enable_stun = true;
     let mut enable_upnp = true;
+    let mut ephemeral = false;
+    let mut data_dir: Option<PathBuf> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -45,6 +47,14 @@ async fn main() -> Result<()> {
                 enable_stun = false;
                 i += 1;
             }
+            "--ephemeral" => {
+                ephemeral = true;
+                i += 1;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--no-upnp" => {
                 enable_upnp = false;
                 i += 1;
@@ -60,7 +70,16 @@ async fn main() -> Result<()> {
         enable_lan_discovery: true,
     };
 
-    let node = RoomNode::start(cfg).await?;
+    let node = if ephemeral {
+        RoomNode::start(cfg).await?
+    } else {
+        // CLI, arayüzle aynı anda çalışabilsin diye ayrı bir kalıcı kimlik kullanır.
+        let dir = match data_dir {
+            Some(d) => d,
+            None => p2p_oda_core::storage::default_data_dir()?.join("cli"),
+        };
+        RoomNode::start_persistent(cfg, dir).await?
+    };
     println!("Düğüm hazır (Sıfır Sunucu / Relay Kapalı)");
     println!("EndpointId: {}", node.endpoint_id());
     println!("Keşfedilen adresler:");
@@ -72,24 +91,35 @@ async fn main() -> Result<()> {
         "create" => {
             let ticket = node.create_room(room.clone()).await?;
             let encoded = ticket.encode()?;
-            println!("
-=== ODA BİLETİ (OFFER) ===");
+            println!(
+                "
+=== ODA BİLETİ (OFFER) ==="
+            );
             println!("{encoded}");
-            println!("==========================
-");
-            println!("Komutlar: mesaj yazıp Enter | /answer <kod> | /file <yol> | /dl <no> <hedef> | /quit");
+            println!(
+                "==========================
+"
+            );
+            println!(
+                "Komutlar: mesaj yazıp Enter | /answer <kod> | /file <yol> | /dl <no> <hedef> | /quit"
+            );
         }
         "join" => {
             let raw = ticket_str.context("--ticket <BILET> gerekli")?;
             let ticket = RoomTicket::decode(&raw)?;
             let answer = node.join_room(&ticket).await?;
             let ans_enc = answer.encode()?;
-            println!("
-'{}' odasına katılım başlatıldı.", ticket.room_name);
+            println!(
+                "
+'{}' odasına katılım başlatıldı.",
+                ticket.room_name
+            );
             println!("=== YANIT BİLETİ (ANSWER - Hole Punch gerekirse karşıya gönder) ===");
             println!("{ans_enc}");
-            println!("===================================================================
-");
+            println!(
+                "===================================================================
+"
+            );
             println!("Komutlar: mesaj yazıp Enter | /file <yol> | /dl <no> <hedef> | /quit");
         }
         _ => {
@@ -125,7 +155,10 @@ async fn main() -> Result<()> {
                     let idx = list.len();
                     println!(
                         "[DOSYA #{idx}] {} ({} byte) — Gönderen: {} | İndirmek için: /dl {idx} ./{}",
-                        offer.name, offer.size, offer.seeder_name, safe_file_name(&offer.name)
+                        offer.name,
+                        offer.size,
+                        offer.seeder_name,
+                        safe_file_name(&offer.name)
                     );
                     list.push(offer);
                 }
@@ -166,7 +199,12 @@ async fn main() -> Result<()> {
         } else if let Some(path_str) = trimmed.strip_prefix("/file ") {
             let path = PathBuf::from(path_str.trim());
             match node.share_file(&path).await {
-                Ok(o) => println!("[PAYLAŞILDI] {} ({} byte, BLAKE3: {}...)", o.name, o.size, &o.blake3_hex[..12]),
+                Ok(o) => println!(
+                    "[PAYLAŞILDI] {} ({} byte, BLAKE3: {}...)",
+                    o.name,
+                    o.size,
+                    &o.blake3_hex[..12]
+                ),
                 Err(e) => eprintln!("Dosya paylaşım hatası: {e}"),
             }
         } else if let Some(rest) = trimmed.strip_prefix("/dl ") {
@@ -201,5 +239,7 @@ async fn main() -> Result<()> {
 fn print_usage() {
     println!("p2p-oda-cli (Sunucusuz P2P Görüşme & Dosya Aktarımı)");
     println!("  Oda kur:   p2p-oda-cli create --name <AD> --room <ODA> [--no-stun] [--no-upnp]");
-    println!("  Katıl:     p2p-oda-cli join --name <AD> --ticket <p2poda1:...> [--no-stun] [--no-upnp]");
+    println!(
+        "  Katıl:     p2p-oda-cli join --name <AD> --ticket <p2poda1:...> [--no-stun] [--no-upnp]"
+    );
 }

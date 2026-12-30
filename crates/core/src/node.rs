@@ -6,14 +6,14 @@
 //! - Doğrudan QUIC ALPN'leri ile BLAKE3 doğrulamalı dosya ve düşük gecikmeli medya taşır.
 
 use crate::auth::{
-    AUTH_ALPN, AUTH_TIMEOUT, client_handshake, generate_room_secret, open_gossip,
-    seal_gossip, server_handshake,
+    AUTH_ALPN, AUTH_TIMEOUT, client_handshake, generate_room_secret, open_gossip, seal_gossip,
+    server_handshake,
 };
-use crate::moderation::{ModAction, ModerationPayload, SignedModeration, is_fresh_version};
 use crate::discovery::{
     ConnectionKind, DiscoveryReport, LanBeacon, classify_socket_addr, discover_local_addresses,
     remove_upnp_map, renew_upnp_map, send_lan_beacon,
 };
+use crate::moderation::{ModAction, ModerationPayload, SignedModeration, is_fresh_version};
 use crate::protocol::{
     FILE_ALPN, FileOffer, FileRequest, FileResponseHeader, GossipMessage, MEDIA_ALPN, MediaPacket,
     VideoLayer,
@@ -31,11 +31,11 @@ use iroh::{Endpoint, EndpointId, RelayMode, TransportAddr};
 use iroh_gossip::{Event as GossipEvent, GossipSender};
 use iroh_gossip::{Gossip, TopicId};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex as StdMutex;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -108,6 +108,11 @@ pub enum RoomEvent {
         bytes: u64,
     },
     MediaReceived(MediaPacket),
+    /// Bir katılımcının konuşma durumu değişti.
+    SpeakingChanged {
+        peer_id: String,
+        speaking: bool,
+    },
     SystemNotice(String),
     /// Sahip bizi odadan attı.
     Kicked,
@@ -184,7 +189,13 @@ impl ProtocolHandler for AuthProtocolHandler {
         };
         let res = tokio::time::timeout(
             AUTH_TIMEOUT,
-            server_handshake(&mut send, &mut recv, &secret, remote.as_bytes(), &self.my_id),
+            server_handshake(
+                &mut send,
+                &mut recv,
+                &secret,
+                remote.as_bytes(),
+                &self.my_id,
+            ),
         )
         .await;
         match res {
@@ -305,7 +316,8 @@ impl ProtocolHandler for FileProtocolHandler {
                         .await
                         .map_err(|e| AcceptError::from_err(e))?;
                 }
-                let _ = send.finish(); let _ = send.stopped().await;
+                let _ = send.finish();
+                let _ = send.stopped().await;
             }
             None => {
                 let header = FileResponseHeader {
@@ -318,7 +330,8 @@ impl ProtocolHandler for FileProtocolHandler {
                 let len_prefix = (header_bytes.len() as u32).to_be_bytes();
                 let _ = send.write_all(&len_prefix).await;
                 let _ = send.write_all(&header_bytes).await;
-                let _ = send.finish(); let _ = send.stopped().await;
+                let _ = send.finish();
+                let _ = send.stopped().await;
             }
         }
         Ok(())
@@ -375,7 +388,6 @@ impl ProtocolHandler for MediaProtocolHandler {
     }
 }
 
-
 /// Düğüm oluşmadan önce router'a takılan, sonradan düğüme bağlanan yenileme işleyicisi.
 #[derive(Clone, Default)]
 struct RotateSlot {
@@ -394,7 +406,6 @@ impl ProtocolHandler for RotateSlot {
         RotateProtocolHandler { node: weak }.accept(conn).await
     }
 }
-
 
 /// Oda sırrı yenilemesini alan işleyici. Yalnızca sahibin imzası kabul edilir.
 #[derive(Clone)]
@@ -447,7 +458,12 @@ impl ProtocolHandler for RotateProtocolHandler {
         if !is_fresh_version(payload.version, last) {
             return Ok(());
         }
-        if node.banned.read().await.contains(&node.endpoint.id().to_string()) {
+        if node
+            .banned
+            .read()
+            .await
+            .contains(&node.endpoint.id().to_string())
+        {
             return Ok(());
         }
         *node.mod_version.write().await = payload.version;
@@ -483,6 +499,9 @@ pub struct RoomNode {
     is_owner: Arc<RwLock<bool>>,
     mod_version: Arc<RwLock<u64>>,
     banned: Arc<RwLock<HashSet<String>>>,
+    store: Option<Arc<crate::storage::LocalStore>>,
+    known_peers: StdMutex<HashMap<String, PeerTicketInfo>>,
+    persist_lock: Mutex<()>,
 }
 
 impl Drop for RoomNode {
@@ -497,12 +516,38 @@ impl Drop for RoomNode {
 
 impl RoomNode {
     /// Sıfır sunucu, sıfır relay (RelayMode::Disabled) ile yeni bir P2P düğümü başlatır.
+    /// Geçici kimlikle başlar (testler ve geçici oturumlar için).
     pub async fn start(config: NodeConfig) -> Result<Arc<Self>> {
+        Self::start_with_store(config, None).await
+    }
+
+    /// Verilen klasördeki kalıcı kimlikle başlar; kurulan odaları da oraya kaydeder.
+    pub async fn start_persistent(config: NodeConfig, dir: PathBuf) -> Result<Arc<Self>> {
+        let store = tokio::task::spawn_blocking(move || crate::storage::LocalStore::open(dir))
+            .await
+            .context("Kalıcı veri klasörü açılamadı")??;
+        Self::start_with_store(config, Some(Arc::new(store))).await
+    }
+
+    async fn start_with_store(
+        config: NodeConfig,
+        store: Option<Arc<crate::storage::LocalStore>>,
+    ) -> Result<Arc<Self>> {
         let memory_lookup = MemoryLookup::new();
+        let key = match &store {
+            Some(st) => {
+                let st = st.clone();
+                tokio::task::spawn_blocking(move || st.load_or_create_key())
+                    .await
+                    .context("Kimlik anahtarı okunamadı")??
+            }
+            None => iroh::SecretKey::generate(),
+        };
 
         // ÖNEMLİ: presets::Minimal + RelayMode::Disabled + clear_address_lookup()
         // Hiçbir n0 relay veya n0 DNS sunucusuna bağlanmaz!
         let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
             .relay_mode(RelayMode::Disabled)
             .clear_address_lookup()
             .address_lookup(memory_lookup.clone())
@@ -523,13 +568,9 @@ impl RoomNode {
             }
         }
 
-        let discovery = discover_local_addresses(
-            v4_port,
-            v6_port,
-            config.enable_upnp,
-            config.enable_stun,
-        )
-        .await;
+        let discovery =
+            discover_local_addresses(v4_port, v6_port, config.enable_upnp, config.enable_stun)
+                .await;
 
         let (events_tx, _) = broadcast::channel(256);
         let shared_files = Arc::new(RwLock::new(HashMap::new()));
@@ -600,6 +641,9 @@ impl RoomNode {
             is_owner: Arc::new(RwLock::new(false)),
             mod_version: Arc::new(RwLock::new(0)),
             banned: access.banned.clone(),
+            store,
+            known_peers: StdMutex::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
         });
         if let Ok(mut slot) = rotate_slot.node.lock() {
             *slot = Arc::downgrade(&node_arc);
@@ -614,7 +658,12 @@ impl RoomNode {
                     .await;
                     let Some(node) = weak.upgrade() else { break };
                     let local = node.upnp_local.lock().ok().and_then(|g| *g);
-                    let active = node.upnp_port.lock().ok().map(|g| g.is_some()).unwrap_or(false);
+                    let active = node
+                        .upnp_port
+                        .lock()
+                        .ok()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
                     if let (Some(local), true) = (local, active) {
                         let _ = tokio::task::spawn_blocking(move || renew_upnp_map(local)).await;
                     }
@@ -661,13 +710,15 @@ impl RoomNode {
         *self.topic_id.write().await = Some(topic_id);
         *self.room_name.write().await = room_name.clone();
 
-        self.start_gossip_loop(topic_id, vec![]).await?;
-
         let owner = self.endpoint.id().to_string();
         *self.owner_id.write().await = Some(owner.clone());
         *self.is_owner.write().await = true;
         *self.mod_version.write().await = 0;
         self.banned.write().await.clear();
+        self.clear_known_peers();
+        self.persist_room(true).await?;
+
+        self.start_gossip_loop(topic_id, vec![]).await?;
         let ticket = RoomTicket::new(room_name, topic_id, self.local_peer_info(), secret, owner);
         if self.config.enable_lan_discovery {
             self.broadcast_lan_beacon(topic_id).await;
@@ -681,11 +732,27 @@ impl RoomNode {
         if ticket.room_secret == [0u8; 32] {
             bail!("Bilette oda sırrı yok");
         }
+        // Sahip kendi kayıtlı odasının biletini yapıştırırsa kayıtlı banları ve güncel sırrı koru.
+        if let Some(store) = &self.store {
+            if store
+                .load_rooms()?
+                .iter()
+                .any(|r| r.topic_bytes == ticket.topic_bytes)
+            {
+                let restored = self.reopen_room(ticket.topic_bytes).await?;
+                return Ok(AnswerTicket::new(
+                    restored.topic_id(),
+                    self.local_peer_info(),
+                    restored.room_secret,
+                ));
+            }
+        }
         *self.room_secret.write().await = Some(ticket.room_secret);
         *self.owner_id.write().await = Some(ticket.owner_id.clone());
         *self.is_owner.write().await = ticket.owner_id == self.endpoint.id().to_string();
         *self.mod_version.write().await = 0;
         self.banned.write().await.clear();
+        self.clear_known_peers();
         let topic_id = ticket.topic_id();
         *self.topic_id.write().await = Some(topic_id);
         *self.room_name.write().await = ticket.room_name.clone();
@@ -701,7 +768,10 @@ impl RoomNode {
                 .first()
                 .map(|a| classify_socket_addr(*a))
                 .unwrap_or(ConnectionKind::Unknown);
-            self.peer_kinds.write().await.insert(p.endpoint_id.clone(), kind);
+            self.peer_kinds
+                .write()
+                .await
+                .insert(p.endpoint_id.clone(), kind);
             self.memory_lookup.add_endpoint_info(addr);
             bootstrap_ids.push(p.endpoint_id()?);
         }
@@ -719,7 +789,11 @@ impl RoomNode {
             self.broadcast_lan_beacon(topic_id).await;
         }
 
-        Ok(AnswerTicket::new(topic_id, self.local_peer_info(), ticket.room_secret))
+        Ok(AnswerTicket::new(
+            topic_id,
+            self.local_peer_info(),
+            ticket.room_secret,
+        ))
     }
 
     /// Karşı taraftan gelen Yanıt Biletini (Answer) ekleyerek eşzamanlı bağlantı / hole punch başlatır.
@@ -764,7 +838,9 @@ impl RoomNode {
         let info = self.local_peer_info();
         let beacon = LanBeacon {
             magic: "p2p-oda-lan-v1".into(),
-            topic_hex: blake3::Hash::from(topic_id.as_bytes().to_owned()).to_hex().to_string(),
+            topic_hex: blake3::Hash::from(topic_id.as_bytes().to_owned())
+                .to_hex()
+                .to_string(),
             endpoint_id: info.endpoint_id,
             peer_name: info.name,
             addrs: info.addrs,
@@ -798,10 +874,9 @@ impl RoomNode {
                             .get(&pid)
                             .copied()
                             .unwrap_or(ConnectionKind::LanDirect);
-                        let _ = node.events_tx.send(RoomEvent::PeerConnected {
-                            peer_id: pid,
-                            kind,
-                        });
+                        let _ = node
+                            .events_tx
+                            .send(RoomEvent::PeerConnected { peer_id: pid, kind });
                         // Yeni komşu gelince kendi varlığımızı ve güncel ban listesini duyur
                         let _ = node.announce_self(false, false, false).await;
                         if *node.is_owner.read().await {
@@ -829,7 +904,8 @@ impl RoomNode {
                             "Gossip mesaj kuyruğu gecikti".into(),
                         ));
                     }
-                    Ok(_) => {} Err(e) => {
+                    Ok(_) => {}
+                    Err(e) => {
                         let _ = node
                             .events_tx
                             .send(RoomEvent::SystemNotice(format!("Gossip hatası: {e}")));
@@ -873,6 +949,32 @@ impl RoomNode {
                             .add_endpoint_info(iroh::EndpointAddr::from_parts(eid, transport));
                     }
                 }
+                if addrs.len() <= 32
+                    && peer_id != self.endpoint.id().to_string()
+                    && EndpointId::from_str(&peer_id).is_ok()
+                    && !self.banned.read().await.contains(&peer_id)
+                    && *self.is_owner.read().await
+                {
+                    let info = PeerTicketInfo {
+                        endpoint_id: peer_id.clone(),
+                        name: peer_name.clone(),
+                        addrs: addrs.clone(),
+                    };
+                    let changed = {
+                        let mut map = self.known_peers.lock().unwrap_or_else(|e| e.into_inner());
+                        if map.get(&peer_id) == Some(&info) {
+                            false
+                        } else if map.len() < 100 || map.contains_key(&peer_id) {
+                            map.insert(peer_id.clone(), info);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.persist_room_log().await;
+                    }
+                }
                 let kind = addrs
                     .first()
                     .map(|a| classify_socket_addr(*a))
@@ -910,10 +1012,21 @@ impl RoomNode {
                 publisher_id,
                 layer,
             } => {
-                self.room_router
-                    .write()
-                    .await
-                    .set_subscription(&publisher_id, &subscriber_id, layer);
+                self.room_router.write().await.set_subscription(
+                    &publisher_id,
+                    &subscriber_id,
+                    layer,
+                );
+            }
+            GossipMessage::Speaking { peer_id, speaking } => {
+                if peer_id != self.endpoint.id().to_string()
+                    && EndpointId::from_str(&peer_id).is_ok()
+                    && !self.banned.read().await.contains(&peer_id)
+                {
+                    let _ = self
+                        .events_tx
+                        .send(RoomEvent::SpeakingChanged { peer_id, speaking });
+                }
             }
             GossipMessage::Moderation(signed) => {
                 self.apply_signed_moderation(&signed).await;
@@ -973,7 +1086,8 @@ impl RoomNode {
         screen_on: bool,
     ) -> Result<()> {
         let info = self.local_peer_info();
-        let can_forward = !self.discovery.global_ipv6.is_empty() || self.discovery.upnp_ipv4.is_some();
+        let can_forward =
+            !self.discovery.global_ipv6.is_empty() || self.discovery.upnp_ipv4.is_some();
         let msg = GossipMessage::PeerAnnounce {
             peer_id: info.endpoint_id,
             peer_name: info.name,
@@ -1142,12 +1256,12 @@ impl RoomNode {
             if let Ok(conn) = self.endpoint.connect(eid, MEDIA_ALPN).await {
                 if let Ok(mut send) = conn.open_uni().await {
                     let _ = send.write_all(&bytes).await;
-                    let _ = send.finish(); let _ = send.stopped().await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
                 }
             }
         }
     }
-
 
     pub async fn is_owner(&self) -> bool {
         *self.is_owner.read().await
@@ -1181,11 +1295,18 @@ impl RoomNode {
         };
         let owner = self.owner_id.read().await.clone().unwrap_or_default();
         let name = self.room_name.read().await.clone();
-        Ok(RoomTicket::new(name, topic, self.local_peer_info(), secret, owner))
+        Ok(RoomTicket::new(
+            name,
+            topic,
+            self.local_peer_info(),
+            secret,
+            owner,
+        ))
     }
 
     /// Odadan çıkar. Ağ düğümü açık kalır.
     pub async fn leave_room(&self) {
+        self.persist_room_log().await;
         *self.gossip_sender.lock().await = None;
         *self.topic_id.write().await = None;
         *self.room_secret.write().await = None;
@@ -1254,7 +1375,8 @@ impl RoomNode {
     async fn owner_moderate(&self, action: ModAction) -> Result<()> {
         let signed = self.sign_action(action).await?;
         self.apply_signed_moderation(&signed).await;
-        self.broadcast_gossip(&GossipMessage::Moderation(signed)).await
+        self.broadcast_gossip(&GossipMessage::Moderation(signed))
+            .await
     }
 
     async fn broadcast_ban_list(&self) -> Result<()> {
@@ -1271,7 +1393,8 @@ impl RoomNode {
             action: ModAction::BanList { banned },
         };
         let signed = SignedModeration::sign(self.endpoint.secret_key(), &payload)?;
-        self.broadcast_gossip(&GossipMessage::Moderation(signed)).await
+        self.broadcast_gossip(&GossipMessage::Moderation(signed))
+            .await
     }
 
     async fn apply_signed_moderation(&self, signed: &SignedModeration) {
@@ -1293,8 +1416,13 @@ impl RoomNode {
         if payload.version > last {
             *self.mod_version.write().await = payload.version;
         }
+        self.apply_moderation_action(owner, payload.action).await;
+        self.persist_room_log().await;
+    }
+
+    async fn apply_moderation_action(&self, owner: String, action: ModAction) {
         let me = self.endpoint.id().to_string();
-        match payload.action {
+        match action {
             ModAction::Kick { target } => {
                 if target == owner {
                     return;
@@ -1350,6 +1478,146 @@ impl RoomNode {
         }
     }
 
+    fn clear_known_peers(&self) {
+        self.known_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Sahibin kayıtlı odaları (en son kullanılan önce).
+    pub fn saved_rooms(&self) -> Result<Vec<crate::storage::SavedRoom>> {
+        match &self.store {
+            Some(st) => st.load_rooms(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    async fn persist_room(&self, _touch: bool) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let _guard = self.persist_lock.lock().await;
+        if !*self.is_owner.read().await {
+            return Ok(());
+        }
+        let Some(topic) = *self.topic_id.read().await else {
+            return Ok(());
+        };
+        let Some(secret) = *self.room_secret.read().await else {
+            return Ok(());
+        };
+        let owner_id = self.owner_id.read().await.clone().unwrap_or_default();
+        if owner_id != self.endpoint.id().to_string() {
+            return Ok(());
+        }
+        let banned = self.banned_ids().await;
+        let mut known_peers: Vec<PeerTicketInfo> = self
+            .known_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|p| !banned.contains(&p.endpoint_id))
+            .cloned()
+            .collect();
+        known_peers.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
+        let room = crate::storage::SavedRoom {
+            room_name: self.room_name.read().await.clone(),
+            topic_bytes: *topic.as_bytes(),
+            room_secret: secret,
+            owner_id,
+            owner_secret: self.endpoint.secret_key().to_bytes(),
+            banned,
+            mod_version: *self.mod_version.read().await,
+            known_peers,
+            updated_ms: now_ms(),
+        };
+        store.save_room(room)
+    }
+
+    async fn persist_room_log(&self) {
+        if let Err(e) = self.persist_room(false).await {
+            let _ = self.events_tx.send(RoomEvent::SystemNotice(format!(
+                "Oda bilgileri diske kaydedilemedi: {e}"
+            )));
+        }
+    }
+
+    /// Kayıtlı bir odayı aynı sahip kimliği, aynı sır ve aynı ban listesiyle yeniden açar.
+    pub async fn reopen_room(self: &Arc<Self>, topic_bytes: [u8; 32]) -> Result<RoomTicket> {
+        let Some(store) = &self.store else {
+            bail!("Kalıcı depolama etkin değil");
+        };
+        let saved = store
+            .load_rooms()?
+            .into_iter()
+            .find(|r| r.topic_bytes == topic_bytes)
+            .context("Kayıtlı oda bulunamadı")?;
+        let owner_key = iroh::SecretKey::from_bytes(&saved.owner_secret);
+        if owner_key.public().to_string() != saved.owner_id
+            || saved.owner_id != self.endpoint.id().to_string()
+        {
+            bail!(
+                "Bu odanın sahip anahtarı mevcut kimlikle eşleşmiyor (kimlik dosyası değişmiş olabilir)"
+            );
+        }
+        if saved.room_secret == [0u8; 32] {
+            bail!("Kayıtlı odanın sırrı geçersiz");
+        }
+        if self.in_room().await {
+            self.leave_room().await;
+        }
+        let topic_id = TopicId::from_bytes(saved.topic_bytes);
+        // Erişim kurallarını ağ bağlantılarından önce geri yükle.
+        *self.banned.write().await = saved.banned.iter().cloned().collect();
+        *self.mod_version.write().await = saved.mod_version;
+        *self.owner_id.write().await = Some(saved.owner_id.clone());
+        *self.is_owner.write().await = true;
+        *self.room_secret.write().await = Some(saved.room_secret);
+        *self.topic_id.write().await = Some(topic_id);
+        *self.room_name.write().await = saved.room_name.clone();
+
+        let mut bootstrap = Vec::new();
+        for peer in saved.known_peers.iter().take(50) {
+            if saved.banned.contains(&peer.endpoint_id) {
+                continue;
+            }
+            if let (Ok(addr), Ok(id)) = (peer.to_endpoint_addr(), peer.endpoint_id()) {
+                if id != self.endpoint.id() {
+                    self.memory_lookup.add_endpoint_info(addr);
+                    bootstrap.push(id);
+                    self.known_peers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(peer.endpoint_id.clone(), peer.clone());
+                }
+            }
+        }
+        self.access.authorized.write().await.clear();
+        self.start_gossip_loop(topic_id, bootstrap.clone()).await?;
+        // Önceki katılımcılara arka planda yeniden bağlanmayı dene.
+        for id in bootstrap {
+            let node = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = node.ensure_authorized(id).await;
+            });
+        }
+        self.persist_room(true).await?;
+        if self.config.enable_lan_discovery {
+            self.broadcast_lan_beacon(topic_id).await;
+        }
+        self.current_ticket().await
+    }
+
+    /// VAD (konuşma algılama) durumu değiştiğinde odaya küçük bir durum mesajı gönderir.
+    pub async fn send_speaking(&self, speaking: bool) -> Result<()> {
+        self.broadcast_gossip(&GossipMessage::Speaking {
+            peer_id: self.endpoint.id().to_string(),
+            speaking,
+        })
+        .await
+    }
+
     /// Sahip: oda sırrını yeniler ve banlı olmayan yetkili üyelere doğrudan iletir.
     pub async fn rotate_room_secret(self: &Arc<Self>) -> Result<RoomTicket> {
         if !*self.is_owner.read().await {
@@ -1358,8 +1626,16 @@ impl RoomNode {
         let new_secret = generate_room_secret();
         let version = self.next_mod_version().await;
         *self.room_secret.write().await = Some(new_secret);
+        self.persist_room(true).await?;
 
-        let peers: Vec<String> = self.access.authorized.read().await.iter().cloned().collect();
+        let peers: Vec<String> = self
+            .access
+            .authorized
+            .read()
+            .await
+            .iter()
+            .cloned()
+            .collect();
         let banned = self.banned.read().await.clone();
         let owner = self.owner_id.read().await.clone().unwrap_or_default();
         let payload = ModerationPayload {
@@ -1508,7 +1784,10 @@ mod tests {
         node_a.send_chat("Merhaba Hollanda!".into()).await.unwrap();
         let got_chat = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Ok(RoomEvent::ChatReceived { text, sender_name, .. }) = ev_b.recv().await {
+                if let Ok(RoomEvent::ChatReceived {
+                    text, sender_name, ..
+                }) = ev_b.recv().await
+                {
                     if text == "Merhaba Hollanda!" && sender_name == "Huseyin" {
                         return true;
                     }
@@ -1565,7 +1844,9 @@ mod tests {
         tokio::fs::write(&src, b"gizli dosya").await.unwrap();
         let offer = host.share_file(&src).await.unwrap();
 
-        attacker.memory_lookup.add_endpoint_info(host.endpoint.addr());
+        attacker
+            .memory_lookup
+            .add_endpoint_info(host.endpoint.addr());
 
         // Dosya: yetkisiz bağlantı kapatılır, içerik gelmez.
         let file_conn = attacker
@@ -1630,7 +1911,8 @@ mod tests {
             .connect(host.endpoint.id(), iroh_gossip::ALPN)
             .await
         {
-            let closed = tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed()).await;
+            let closed =
+                tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed()).await;
             assert!(closed.is_ok(), "yetkisiz gossip bağlantısı kapatılmadı");
         }
 
@@ -1707,7 +1989,12 @@ mod tests {
         assert!(!guest.is_owner().await);
 
         // Sahip olmayan kick deneyemez.
-        assert!(guest.kick_peer(&owner.endpoint_id().to_string()).await.is_err());
+        assert!(
+            guest
+                .kick_peer(&owner.endpoint_id().to_string())
+                .await
+                .is_err()
+        );
 
         let guest_id = guest.endpoint_id().to_string();
         owner.ban_peer(&guest_id).await.unwrap();
@@ -1773,5 +2060,103 @@ mod tests {
 
         owner.shutdown().await.unwrap();
         guest.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_saved_room_restores_owner_secret_and_bans() {
+        let dir = crate::storage::test_dir("reopen");
+        let guest_dir = crate::storage::test_dir("guest");
+        let owner = RoomNode::start_persistent(test_cfg("Sahip"), dir.clone())
+            .await
+            .unwrap();
+        let guest = RoomNode::start_persistent(test_cfg("Misafir"), guest_dir.clone())
+            .await
+            .unwrap();
+        let mut ev_owner = owner.subscribe_events();
+        let mut ev_guest = guest.subscribe_events();
+
+        let ticket = owner.create_room("Kalıcı Oda".into()).await.unwrap();
+        guest.join_room(&ticket).await.unwrap();
+        wait_peer(&mut ev_owner).await;
+        wait_peer(&mut ev_guest).await;
+
+        // Konuşma durumu diğer katılımcıya ulaşır.
+        guest.send_speaking(true).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(RoomEvent::SpeakingChanged { speaking: true, .. }) = ev_owner.recv().await
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(got, "konuşma durumu ulaşmadı");
+
+        let rotated = owner.rotate_room_secret().await.unwrap();
+        // Ban listesini doğrudan saklama yolundan doğrulamak için ban kararı uygula.
+        let guest_id = guest.endpoint_id().to_string();
+        let _ = owner.ban_peer(&guest_id).await;
+        let owner_id = owner.endpoint_id();
+        let version = *owner.mod_version.read().await;
+        assert!(owner.banned_ids().await.contains(&guest_id));
+        owner.shutdown().await.unwrap();
+        guest.shutdown().await.unwrap();
+        owner.endpoint.close().await;
+        guest.endpoint.close().await;
+
+        let owner2 = RoomNode::start_persistent(test_cfg("Sahip"), dir.clone())
+            .await
+            .unwrap();
+        let guest2 = RoomNode::start_persistent(test_cfg("Misafir"), guest_dir)
+            .await
+            .unwrap();
+        assert_eq!(owner2.endpoint_id(), owner_id);
+        assert_eq!(guest2.endpoint_id().to_string(), guest_id);
+        let saved = owner2.saved_rooms().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].owner_secret,
+            owner2.endpoint.secret_key().to_bytes()
+        );
+
+        let reopened = owner2.reopen_room(ticket.topic_bytes).await.unwrap();
+        assert!(owner2.is_owner().await);
+        assert_eq!(reopened.room_secret, rotated.room_secret);
+        assert_eq!(reopened.room_name, "Kalıcı Oda");
+        assert_eq!(reopened.owner_id, owner_id.to_string());
+        assert_eq!(*owner2.mod_version.read().await, version);
+        assert!(owner2.banned_ids().await.contains(&guest_id));
+
+        guest2
+            .memory_lookup
+            .add_endpoint_info(owner2.endpoint.addr());
+        let _ = guest2.join_room(&reopened).await;
+        assert!(
+            guest2
+                .ensure_authorized(owner2.endpoint_id())
+                .await
+                .is_err()
+        );
+        assert!(!owner2.access.is_authorized(&guest2.endpoint_id()).await);
+
+        // Yeniden açılan odada sahip moderasyona devam edebilir.
+        let _ = owner2.unban_peer(&guest_id).await;
+        assert!(owner2.saved_rooms().unwrap()[0].banned.is_empty());
+        assert_eq!(owner2.saved_rooms().unwrap()[0].mod_version, version + 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("rooms.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = ev_guest.try_recv();
+        owner2.shutdown().await.unwrap();
+        guest2.shutdown().await.unwrap();
     }
 }

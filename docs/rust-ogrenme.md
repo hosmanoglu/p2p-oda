@@ -73,3 +73,10 @@ Karşıdan gelen dosya adı bir yol olabilir. `rsplit` ile `/` ve `\\` ayraçlar
 
 ## 14. Sürüm numarası ile replay koruması
 İmzalı bir mesaj geçerli olsa bile daha önce gönderilmiş olabilir. Her karara artan bir sürüm koyup yalnızca daha yeni sürümü kabul edersek, eski mesajın tekrar gönderilmesi etkisiz kalır.
+
+
+## 15. Dosya yazma, `Arc` ile paylaşılan depo ve crate
+`dirs` crate'i, her işletim sisteminde doğru uygulama veri klasörünü verir; böylece yol bilgisini koda elle yazmayız. `Arc<LocalStore>`, aynı deponun kopyalanmadan birden fazla yerden kullanılmasını sağlar. `fs::rename` yazılan geçici dosyayı asıl dosyanın yerine koyar; yazma yarıda kalırsa eski dosya bozulmaz.
+
+## 16. `tokio::sync::watch`
+`watch` kanalı yalnızca en son değeri tutar. Gönderen taraf `send_if_modified` ile sadece konuşma durumu değişince haber verir; tek bir alıcı görev bu değişiklikleri sırayla ağa gönderir. Her değişiklikte ayrı görev başlatmak, mesajların sırasını karıştırabilirdi.

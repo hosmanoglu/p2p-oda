@@ -97,6 +97,8 @@ pub enum GossipMessage {
         from_name: String,
         text: String,
     },
+    /// Konuşma durumu; yalnızca değiştiğinde gönderilir.
+    Speaking { peer_id: String, speaking: bool },
     /// Oda sahibinin imzaladığı moderasyon kararı (kick / ban / unban / ban listesi).
     Moderation(crate::moderation::SignedModeration),
 }

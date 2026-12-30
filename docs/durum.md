@@ -35,3 +35,5 @@
 - **Güvenlik taraması:** Oda sırrı el sıkışması, gossip şifreleme, dosya adı temizliği, UPnP kaldırma/yenileme eklendi. Ayrıntı `docs/guvenlik.md`.
 
 - **Arayüz ve moderasyon:** Durum çubuğu, giriş ekranı, katılımcı paneli, sahip imzalı kick/ban/unban ve oda şifresi yenileme eklendi.
+
+- **Kalıcı kimlik:** Kimlik anahtarı ve kurulan odalar uygulama veri klasöründe saklanıyor; **Son odalar** ile sahip odayı yeniden açabiliyor. Diğer katılımcıların gerçek konuşma durumu gösteriliyor.

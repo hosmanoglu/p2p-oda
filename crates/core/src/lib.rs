@@ -7,5 +7,6 @@ pub mod node;
 pub mod protocol;
 pub mod router;
 pub mod safe_path;
+pub mod storage;
 pub mod stun;
 pub mod ticket;

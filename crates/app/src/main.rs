@@ -13,7 +13,9 @@ use p2p_oda_core::ticket::{AnswerTicket, RoomTicket};
 use p2p_oda_media::audio::{AudioInput, AudioOutput, EncodedAudioFrame};
 use p2p_oda_media::camera::CameraCapture;
 use p2p_oda_media::screen::ScreenCapture;
-use p2p_oda_media::video::{AdaptiveH264Codec, SimulcastJpegCodec, VideoCodec, VideoFrame, generate_test_pattern};
+use p2p_oda_media::video::{
+    AdaptiveH264Codec, SimulcastJpegCodec, VideoCodec, VideoFrame, generate_test_pattern,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -97,6 +99,9 @@ struct P2pOdaApp {
     owner_id: String,
     banned: Vec<String>,
     show_bans: bool,
+    saved_rooms: Vec<p2p_oda_core::storage::SavedRoom>,
+    peer_speaking: HashMap<String, bool>,
+    speaking_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl P2pOdaApp {
@@ -146,6 +151,9 @@ impl P2pOdaApp {
             owner_id: String::new(),
             banned: Vec::new(),
             show_bans: false,
+            saved_rooms: Vec::new(),
+            peer_speaking: HashMap::new(),
+            speaking_tx: None,
         }
     }
 
@@ -159,8 +167,25 @@ impl P2pOdaApp {
             enable_stun: self.enable_stun,
             enable_lan_discovery: true,
         };
-        match self.rt.block_on(RoomNode::start(cfg)) {
+        let started = match p2p_oda_core::storage::default_data_dir() {
+            Ok(dir) => self.rt.block_on(RoomNode::start_persistent(cfg, dir)),
+            Err(e) => Err(e),
+        };
+        match started {
             Ok(n) => {
+                let (tx, mut rx) = tokio::sync::watch::channel(false);
+                let sender_node = Arc::clone(&n);
+                // Tek görev: konuşma değişikliklerini sırayla ve yalnızca değişince gönderir.
+                self.rt.spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        let speaking = *rx.borrow_and_update();
+                        if sender_node.in_room().await {
+                            let _ = sender_node.send_speaking(speaking).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                });
+                self.speaking_tx = Some(tx);
                 self.discovered_summary = n
                     .discovery
                     .prioritized_addrs()
@@ -178,6 +203,71 @@ impl P2pOdaApp {
         }
     }
 
+    fn refresh_saved_rooms(&mut self) {
+        let store = match p2p_oda_core::storage::default_data_dir()
+            .and_then(p2p_oda_core::storage::LocalStore::open)
+        {
+            Ok(st) => st,
+            Err(e) => {
+                self.status_line = format!("Kayıtlı veriler açılamadı: {e}");
+                return;
+            }
+        };
+        // Kimliği ilk açılışta oluştur veya doğrula.
+        let _ = store.load_or_create_key();
+        match store.load_rooms() {
+            Ok(rooms) => self.saved_rooms = rooms,
+            Err(e) => self.status_line = format!("Kayıtlı odalar okunamadı: {e}"),
+        }
+        let warnings = store.warnings();
+        if !warnings.is_empty() {
+            self.status_line = warnings.join(" ");
+        }
+    }
+
+    fn reopen_saved_room(&mut self, topic: [u8; 32]) {
+        let Some(node) = self.ensure_node() else {
+            return;
+        };
+        match self.rt.block_on(node.reopen_room(topic)).and_then(|t| {
+            let enc = t.encode()?;
+            Ok((t, enc))
+        }) {
+            Ok((t, enc)) => {
+                self.my_offer_ticket = enc;
+                self.my_answer_ticket.clear();
+                self.phase = RoomPhase::Inside;
+                self.active_room = t.room_name.clone();
+                self.room_name = t.room_name.clone();
+                self.is_owner = true;
+                self.owner_id = t.owner_id;
+                self.peers.clear();
+                self.peer_speaking.clear();
+                self.banned = self.rt.block_on(node.banned_ids());
+                self.status_line = format!(
+                    "'{}' odası sahip olarak yeniden açıldı. Güncel adresi içeren bileti kopyalayabilirsiniz.",
+                    t.room_name
+                );
+            }
+            Err(e) => self.status_line = format!("Oda yeniden açılamadı: {e}"),
+        }
+    }
+
+    fn sync_speaking(&self) {
+        if let Some(tx) = &self.speaking_tx {
+            let speaking =
+                self.phase != RoomPhase::Outside && self.audio_in.is_some() && self.mic_speaking;
+            tx.send_if_modified(|v| {
+                if *v != speaking {
+                    *v = speaking;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     fn create_room(&mut self) {
         let Some(node) = self.ensure_node() else {
             return;
@@ -192,7 +282,8 @@ impl P2pOdaApp {
                     self.is_owner = true;
                     self.owner_id = node.endpoint_id().to_string();
                     self.peers.clear();
-                    self.status_line = format!("'{room}' odası kuruldu. Bileti kopyalayıp karşıya gönderin.");
+                    self.status_line =
+                        format!("'{room}' odası kuruldu. Bileti kopyalayıp karşıya gönderin.");
                 }
                 Err(e) => self.status_line = format!("Bilet kodlama hatası: {e}"),
             },
@@ -246,7 +337,8 @@ impl P2pOdaApp {
             Ok(ans) => match self.rt.block_on(node.apply_answer_ticket(&ans)) {
                 Ok(()) => {
                     self.answer_ticket_input.clear();
-                    self.status_line = "Yanıt bileti eklendi — eşzamanlı hole punch başlatıldı!".into();
+                    self.status_line =
+                        "Yanıt bileti eklendi — eşzamanlı hole punch başlatıldı!".into();
                 }
                 Err(e) => self.status_line = format!("Yanıt bileti uygulanamadı: {e}"),
             },
@@ -288,7 +380,8 @@ impl P2pOdaApp {
                     if self.audio_out.is_none() {
                         self.audio_out = AudioOutput::start().ok();
                     }
-                    self.status_line = "Mikrofon açık (Opus 20 kbps + RNNoise gürültü engelleme + VAD).".into();
+                    self.status_line =
+                        "Mikrofon açık (Opus 20 kbps + RNNoise gürültü engelleme + VAD).".into();
                 }
                 Err(e) => self.status_line = format!("Mikrofon açılamadı: {e}"),
             }
@@ -376,7 +469,9 @@ impl P2pOdaApp {
         let encoded = if let Some(enc) = self.video_encoder.as_mut() {
             enc.encode(frame, layer, is_screen).map(|v| (v, true))
         } else {
-            SimulcastJpegCodec.encode(frame, layer, is_screen).map(|v| (v, false))
+            SimulcastJpegCodec
+                .encode(frame, layer, is_screen)
+                .map(|v| (v, false))
         };
         let Ok(((payload, w, h), is_h264)) = encoded else {
             return;
@@ -422,6 +517,7 @@ impl P2pOdaApp {
                     self.status_line = format!("Yeni katılımcı bağlandı ({}).", kind.label());
                 }
                 RoomEvent::PeerDisconnected { peer_id } => {
+                    self.peer_speaking.remove(&peer_id);
                     self.peers.remove(&peer_id);
                     self.textures.remove(&format!("peer_{peer_id}"));
                 }
@@ -502,13 +598,19 @@ impl P2pOdaApp {
                         }
                     }
                 },
+                RoomEvent::SpeakingChanged { peer_id, speaking } => {
+                    if self.peer_speaking.len() < 100 || self.peer_speaking.contains_key(&peer_id) {
+                        self.peer_speaking.insert(peer_id, speaking);
+                    }
+                }
                 RoomEvent::SystemNotice(msg) => {
                     self.status_line = msg;
                 }
                 RoomEvent::Kicked => {
                     self.phase = RoomPhase::Outside;
                     self.peers.clear();
-                    self.status_line = "Oda sahibi sizi odadan attı. Yeni biletle tekrar katılabilirsiniz.".into();
+                    self.status_line =
+                        "Oda sahibi sizi odadan attı. Yeni biletle tekrar katılabilirsiniz.".into();
                 }
                 RoomEvent::Banned => {
                     self.phase = RoomPhase::Outside;
@@ -591,9 +693,21 @@ impl P2pOdaApp {
 
 impl eframe::App for P2pOdaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(topic) =
+            ctx.data_mut(|d| d.remove_temp::<[u8; 32]>(egui::Id::new("reopen_room")))
+        {
+            if self.phase == RoomPhase::Outside {
+                self.reopen_saved_room(topic);
+            }
+        }
+        // Odalardan çıkılınca listeyi tazelemek için önceki durumu izle.
+        let was_outside = ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::new("was_outside")))
+            .unwrap_or(false);
         self.poll_events_and_media(ctx);
 
         // Düşük CPU: aktif medya varsa ~20 FPS, boşta 4 FPS yenile
+        self.sync_speaking();
         let refresh = if self.camera.is_some()
             || self.screen.is_some()
             || self.audio_in.is_some()
@@ -605,7 +719,6 @@ impl eframe::App for P2pOdaApp {
             Duration::from_millis(250)
         };
         ctx.request_repaint_after(refresh);
-
 
         // Koyu tema ve okunur yazı boyutu
         let mut style = (*ctx.style()).clone();
@@ -627,6 +740,15 @@ impl eframe::App for P2pOdaApp {
                 self.banned = self.rt.block_on(node.banned_ids());
             }
         }
+
+        if self.phase == RoomPhase::Outside && !self.peer_speaking.is_empty() {
+            self.peer_speaking.clear();
+        }
+        let outside = self.phase == RoomPhase::Outside;
+        if outside && !was_outside {
+            self.refresh_saved_rooms();
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("was_outside"), outside));
 
         self.draw_status_bar(ctx);
         self.draw_media_bar(ctx);
@@ -695,7 +817,8 @@ impl P2pOdaApp {
                             .unwrap_or_else(|| "Bekleniyor".into());
                         Self::badge(ui, &kind, egui::Color32::from_rgb(90, 170, 240));
                         ui.label(format!("{} kişi", self.peers.len() + 1));
-                        if !self.my_offer_ticket.is_empty() && ui.button("Bileti kopyala").clicked() {
+                        if !self.my_offer_ticket.is_empty() && ui.button("Bileti kopyala").clicked()
+                        {
                             ctx.copy_text(self.my_offer_ticket.clone());
                             self.status_line = "Oda bileti panoya kopyalandı.".into();
                         }
@@ -726,19 +849,34 @@ impl P2pOdaApp {
                 {
                     self.denoise_enabled.store(denoise, Ordering::Relaxed);
                 }
-                let mic_lbl = if self.audio_in.is_some() { "Mikrofonu Kapat" } else { "Mikrofonu Aç" };
+                let mic_lbl = if self.audio_in.is_some() {
+                    "Mikrofonu Kapat"
+                } else {
+                    "Mikrofonu Aç"
+                };
                 if ui.button(mic_lbl).clicked() {
                     self.toggle_audio();
                 }
-                let cam_lbl = if self.camera.is_some() { "Kamerayı Kapat" } else { "Kamerayı Aç" };
+                let cam_lbl = if self.camera.is_some() {
+                    "Kamerayı Kapat"
+                } else {
+                    "Kamerayı Aç"
+                };
                 if ui.button(cam_lbl).clicked() {
                     self.toggle_camera();
                 }
-                let scr_lbl = if self.screen.is_some() { "Ekranı Durdur" } else { "Ekran Paylaş" };
+                let scr_lbl = if self.screen.is_some() {
+                    "Ekranı Durdur"
+                } else {
+                    "Ekran Paylaş"
+                };
                 if ui.button(scr_lbl).clicked() {
                     self.toggle_screen();
                 }
-                if ui.selectable_label(self.test_pattern_on, "Test Deseni").clicked() {
+                if ui
+                    .selectable_label(self.test_pattern_on, "Test Deseni")
+                    .clicked()
+                {
                     self.test_pattern_on = !self.test_pattern_on;
                     if !self.test_pattern_on {
                         self.textures.remove("local_cam");
@@ -746,7 +884,11 @@ impl P2pOdaApp {
                     self.announce_media_state();
                 }
                 ui.separator();
-                let vad_text = if self.mic_speaking { "Konuşuyor" } else { "Sessiz" };
+                let vad_text = if self.mic_speaking {
+                    "Konuşuyor"
+                } else {
+                    "Sessiz"
+                };
                 ui.add(
                     egui::ProgressBar::new((self.mic_rms * 5.0).clamp(0.0, 1.0))
                         .desired_width(130.0)
@@ -804,6 +946,8 @@ impl P2pOdaApp {
                     .collect();
                 rows.sort_by(|a, b| a.1.cmp(&b.1));
                 for (pid, name, kind, audio, camera, screen, is_owner_peer) in rows {
+                    let peer_is_speaking = audio
+                        && self.peer_speaking.get(&pid).copied().unwrap_or(false);
                     let resp = egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(&name);
@@ -820,6 +964,16 @@ impl P2pOdaApp {
                                 .small()
                                 .color(egui::Color32::from_rgb(120, 200, 150)),
                         );
+                        if peer_is_speaking {
+                            ui.label(
+                                egui::RichText::new("Konuşuyor")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(70, 220, 120)),
+                            );
+                        } else {
+                            ui.small("Sessiz");
+                        }
                         ui.small(format!(
                             "Mik: {}   Kam: {}   Ekran: {}",
                             if audio { "açık" } else { "kapalı" },
@@ -862,6 +1016,9 @@ impl P2pOdaApp {
                     }
                     if ui.button("Oda şifresini yenile").clicked() {
                         action = Some((String::new(), 4));
+                    }
+                    if !self.banned.is_empty() {
+                        ui.small("Banlı kişi elle yeni kimlik üretirse girebilir. Bunu önlemek için oda şifresini yenileyin.");
                     }
                 }
 
@@ -948,7 +1105,9 @@ impl P2pOdaApp {
                                         .inner_margin(egui::Margin::symmetric(10, 6))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
-                                                ui.small(egui::RichText::new(&entry.sender).strong());
+                                                ui.small(
+                                                    egui::RichText::new(&entry.sender).strong(),
+                                                );
                                                 ui.label(&entry.text);
                                             });
                                         });
@@ -977,7 +1136,8 @@ impl P2pOdaApp {
                         if let Some(node) = self.node.clone() {
                             match self.rt.block_on(node.share_file(&path)) {
                                 Ok(o) => {
-                                    self.status_line = format!("Paylaşıldı: {} ({} bayt)", o.name, o.size);
+                                    self.status_line =
+                                        format!("Paylaşıldı: {} ({} bayt)", o.name, o.size);
                                 }
                                 Err(e) => self.status_line = format!("Paylaşım hatası: {e}"),
                             }
@@ -1046,6 +1206,26 @@ impl P2pOdaApp {
                             self.join_room();
                         }
                     });
+                    if !self.saved_rooms.is_empty() {
+                        ui.add_space(12.0);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_max_width(460.0);
+                            ui.strong("Son odalar");
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for room in &self.saved_rooms {
+                                        ui.horizontal(|ui| {
+                                            ui.label(&room.room_name);
+                                            ui.small(format!("Sahip · {} banlı", room.banned.len()));
+                                            if ui.small_button("Yeniden aç").clicked() {
+                                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("reopen_room"), room.topic_bytes));
+                                            }
+                                        });
+                                    }
+                                });
+                        });
+                    }
                     ui.add_space(12.0);
                     ui.label(egui::RichText::new(&self.status_line).italics());
                 });
@@ -1094,8 +1274,6 @@ impl P2pOdaApp {
             }
         });
     }
-
-
 }
 
 fn main() -> eframe::Result<()> {

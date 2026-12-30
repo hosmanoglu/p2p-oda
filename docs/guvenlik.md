@@ -96,8 +96,22 @@ Windows ve macOS, uygulama ilk kez ağ dinlemeye başladığında izin sorabilir
 - Eski bir ban kaldırma veya ban mesajının tekrar oynatılması sürüm numarasıyla reddedilir.
 - Banlı kimlik, oda sırrını bilse bile el sıkışmada reddedilir ve açık bağlantısı kapatılır.
 
---ÖNEMLİ-- Sahip anahtarı, uygulamanın o çalışmasındaki uç nokta anahtarıdır. Uygulama kapanıp açılırsa anahtar değişir; eski oda sahibi olarak moderasyon yapılamaz. Sahipliği kalıcı saklamıyoruz.
+Sahip anahtarı artık diskte kalıcı olarak saklanır. Sahip, uygulamayı yeniden açıp **Son odalar** listesinden odayı açınca sahipliğini ve ban listesini korur.
 
---ÖNEMLİ-- Ban, uç nokta kimliğine bağlıdır. Banlı kişi uygulamayı yeniden başlatıp yeni kimlik alırsa, eski bilet ve eski sır hâlâ geçerliyse geri dönebilir. Sahip "Oda şifresini yenile" kullanmalı ve yeni bileti yalnızca güvenilen kişilere vermelidir. Yenileme sırasında çevrimdışı olan üye yeni sırrı alamaz; yeni biletle tekrar katılması gerekir.
+--ÖNEMLİ-- Ban, kalıcı uç nokta kimliğine bağlıdır; banlı kişi uygulamayı yeniden başlatınca aynı kimlik kalır ve ban sürer. Ancak banlı kişi uygulamayı elle sıfırlayarak veya veri dosyalarını değiştirerek yeni kimlik üretebilir. Bu durumda sahip **Oda şifresini yenile** seçeneğini kullanmalı ve yeni bileti yalnızca güvendiği kişilere vermelidir. Yenileme sırasında çevrimdışı olan üyenin yeni biletle katılması gerekir.
 
 --ÖNEMLİ-- Kick kalıcı değildir. Atılan kişi aynı biletle yeniden girebilir. Kalıcı engel için ban gerekir.
+
+
+## Kalıcı kimlik ve yerel dosyalar
+
+- Arayüzün kimlik anahtarı `identity.key`, kurulan odalar `rooms.json` dosyasında saklanır.
+  - macOS: `~/Library/Application Support/p2p-oda/`
+  - Windows: `%APPDATA%\p2p-oda\`
+  - CLI aynı klasörün `cli` alt klasörünü kullanır.
+- Unix'te dosya izinleri 0600, klasör izni 0700'dür. Windows'ta dosyalar kullanıcı profilinin erişim izinlerine bağlıdır.
+- `rooms.json`; oda adı, oda sırrı, sahip anahtarı, ban listesi ve moderasyon sürümünü içerir. Bozuk dosyalar silinmez, `.bak` (veya `.bak.1`, ...) adıyla korunur; yedekler de gizli bilgi içerebilir.
+
+--ÖNEMLİ-- Anahtar ve oda dosyaları yerel diskte şifrelenmeden durur. Bu dosyaları okuyabilen biri (aynı kullanıcı hesabındaki kötü amaçlı yazılım, çalınan veya yedeklenen bilgisayar) sizin kimliğinizle bağlanabilir, sahibi olduğunuz odalarda kullanıcı atabilir veya banlayabilir ve oda sırrıyla odaya girebilir. Disk şifrelemesini (FileVault / BitLocker) açık tutun. Dosyalar çalındıysa yeni kimlik ve yeni oda oluşturup katılımcılara haber verin.
+
+--ÖNEMLİ-- `identity.key` kaybolursa veya bozulursa yeni kimlik üretilir. Eski odalar yeni kimlikle sahip olarak açılamaz. Eski dosya yedekte kaldıysa geri yüklenebilir.

@@ -74,4 +74,13 @@ Doğrudan bağlantı fiziksel olarak kurulamaz. Bu durumda IPv6'lı veya UPnP'li
 4. A "Odadan at" seçsin. B giriş ekranına dönmeli. B aynı biletle tekrar katılabilmeli.
 5. A, B'yi "Banla (süresiz)" ile banlasın. B odadan düşmeli. B aynı biletle tekrar girmeyi denesin; girememeli.
 6. A "Banlılar" listesinden "Banı kaldır" seçsin. B aynı biletle tekrar katılabilmeli.
-7. Banlı kişi yeni kimlikle dönebiliyorsa A "Oda şifresini yenile" desin, yeni bileti kopyalasın. Eski biletle giriş başarısız olmalı.
+7. B uygulamayı yeniden başlatsın; banın sürdüğünü doğrulayın. Ardından A **Oda şifresini yenile** desin. Ban kalktığında bile eski biletle giriş başarısız olmalı, yeni biletle başarılı olmalı.
+
+
+## 5. Kalıcı kimlik ve konuşma göstergesi
+
+1. A bir oda kursun, B'yi banlasın. İki tarafta da uygulamayı kapatıp açın.
+2. A giriş ekranındaki **Son odalar** listesinden odayı **Yeniden aç** ile açsın. A hâlâ sahip olmalı ve B **Banlılar** listesinde kalmalı.
+3. B, A'nın yeni kopyaladığı biletle katılmayı denesin; ban nedeniyle girememeli.
+4. C katılsın ve mikrofona konuşsun. A'nın katılımcı panelinde C'nin yanında yeşil **Konuşuyor** yazmalı; C susunca veya mikrofonu kapatınca **Sessiz** olmalı.
+5. macOS'ta `ls -l ~/Library/Application\ Support/p2p-oda` çıktısında dosya izinleri `-rw-------` olmalı.

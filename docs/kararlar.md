@@ -76,5 +76,13 @@ Türk ISS'lerinde (TTNET, Superonline, TurkNet vb.) IPv4 tarafında CGNAT yaygı
 - Atma, ban ve ban kaldırma kararları sahibin gizli anahtarıyla imzalanır ve gossip ile yayılır. Her peer imzayı biletteki sahip kimliğiyle doğrular.
 - Her kararda artan sürüm numarası vardır. Eski veya tekrar gelen sürüm reddedilir.
 - Kick hedefi odadan çıkarır; aynı biletle tekrar girebilir. Ban, kimliği ban listesine ekler ve el sıkışmada reddeder.
-- Banlı kişi uygulamayı yeniden başlatınca yeni kimlik alabilir. Buna karşı sahip "Oda şifresini yenile" ile yeni sır üretir ve yeni sırrı yalnızca banlı olmayan yetkili üyelere doğrudan bağlantıyla gönderir.
-- Sahiplik bu oturumdaki anahtara bağlıdır. Uygulama yeniden başlarsa uç nokta anahtarı değişir ve eski sahiplik sürmez.
+- Banlı kişinin kimliği uygulama yeniden başlayınca değişmez. Elle yeni kimlik üretilmesine karşı sahip **Oda şifresini yenile** ile yeni sır üretir ve bunu yalnızca banlı olmayan yetkili üyelere doğrudan gönderir.
+- Sahiplik, diskte saklanan kalıcı anahtara bağlıdır.
+
+
+## Kalıcı kimlik ve konuşma durumu
+
+- `dirs` crate'i ile bulunan uygulama veri klasöründe `identity.key` ve `rooms.json` saklanır. Sahip anahtarı, düğümün kalıcı Ed25519 kimliğidir ve oda kaydında da tutulur.
+- Arayüz giriş ekranındaki **Son odalar** listesi, sahibin kurduğu odaları ban listesi ve sürümüyle yeniden açar. Portlar uygulamayı yeniden açınca değişebildiği için güncel bilet üretilir.
+- CLI, arayüzle aynı bilgisayarda çakışmasın diye `cli` alt klasörünü kullanır. Aynı anda birden çok CLI için `--data-dir <klasör>` veya `--ephemeral` kullanılabilir. Testler geçici klasörler veya geçici kimlikler kullanır.
+- VAD durumu değişince "Speaking"` gossip mesajı gönderilir; katılımcı panelinde gerçek konuşma durumu gösterilir.
