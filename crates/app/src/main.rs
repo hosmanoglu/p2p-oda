@@ -12,8 +12,9 @@ use p2p_oda_core::ticket::{AnswerTicket, RoomTicket};
 use p2p_oda_media::audio::{AudioInput, AudioOutput, EncodedAudioFrame};
 use p2p_oda_media::camera::CameraCapture;
 use p2p_oda_media::screen::ScreenCapture;
-use p2p_oda_media::video::{SimulcastJpegCodec, VideoCodec, VideoFrame, generate_test_pattern};
+use p2p_oda_media::video::{SimulcastH264Codec, SimulcastJpegCodec, VideoCodec, VideoFrame, generate_test_pattern};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,7 @@ struct P2pOdaApp {
     audio_in: Option<AudioInput>,
     audio_out: Option<AudioOutput>,
     audio_rx: Option<mpsc::Receiver<EncodedAudioFrame>>,
+    denoise_enabled: Arc<AtomicBool>,
     mic_rms: f32,
     mic_speaking: bool,
 
@@ -71,6 +73,10 @@ struct P2pOdaApp {
     test_pattern_on: bool,
     last_pattern_tick: Instant,
     media_seq: u32,
+
+    // H.264 kodlayıcı (yerel) ve her uzak peer için ayrı H.264 çözücü
+    video_encoder: Option<SimulcastH264Codec>,
+    peer_decoders: HashMap<String, SimulcastH264Codec>,
 
     // Ekranda gösterilen dokular (yerel + uzak peer'lar)
     textures: HashMap<String, egui::TextureHandle>,
@@ -104,6 +110,7 @@ impl P2pOdaApp {
             audio_in: None,
             audio_out: None,
             audio_rx: None,
+            denoise_enabled: Arc::new(AtomicBool::new(true)),
             mic_rms: 0.0,
             mic_speaking: false,
             camera: None,
@@ -113,6 +120,8 @@ impl P2pOdaApp {
             test_pattern_on: false,
             last_pattern_tick: Instant::now(),
             media_seq: 0,
+            video_encoder: SimulcastH264Codec::new().ok(),
+            peer_decoders: HashMap::new(),
             textures: HashMap::new(),
         }
     }
@@ -238,14 +247,14 @@ impl P2pOdaApp {
             self.status_line = "Mikrofon kapatıldı.".into();
         } else {
             let (tx, rx) = mpsc::sync_channel(8);
-            match AudioInput::start(tx) {
+            match AudioInput::start(tx, Arc::clone(&self.denoise_enabled)) {
                 Ok(inp) => {
                     self.audio_in = Some(inp);
                     self.audio_rx = Some(rx);
                     if self.audio_out.is_none() {
                         self.audio_out = AudioOutput::start().ok();
                     }
-                    self.status_line = "Mikrofon açık (VAD aktif — yalnızca konuşurken gönderir).".into();
+                    self.status_line = "Mikrofon açık (Opus 20 kbps + RNNoise gürültü engelleme + VAD).".into();
                 }
                 Err(e) => self.status_line = format!("Mikrofon açılamadı: {e}"),
             }
@@ -325,23 +334,28 @@ impl P2pOdaApp {
         if peer_ids.is_empty() {
             return;
         }
-        let codec = SimulcastJpegCodec;
         let layer = if peer_ids.len() > 4 && !is_screen {
             VideoLayer::Thumbnail
         } else {
             VideoLayer::Active
         };
-        let Ok((payload, w, h)) = codec.encode(frame, layer, is_screen) else {
+        let encoded = if let Some(enc) = self.video_encoder.as_mut() {
+            enc.encode(frame, layer, is_screen).map(|v| (v, true))
+        } else {
+            SimulcastJpegCodec.encode(frame, layer, is_screen).map(|v| (v, false))
+        };
+        let Ok(((payload, w, h), is_h264)) = encoded else {
             return;
         };
         self.media_seq = self.media_seq.wrapping_add(1);
         let pkt = MediaPacket {
             sender_id: node.endpoint_id().to_string(),
             sender_name: self.display_name.clone(),
-            kind: if is_screen {
-                MediaKind::ScreenFrame(layer)
-            } else {
-                MediaKind::CameraFrame(layer)
+            kind: match (is_screen, is_h264) {
+                (true, true) => MediaKind::ScreenH264(layer),
+                (false, true) => MediaKind::CameraH264(layer),
+                (true, false) => MediaKind::ScreenFrame(layer),
+                (false, false) => MediaKind::CameraFrame(layer),
             },
             seq: self.media_seq,
             width: w,
@@ -416,6 +430,14 @@ impl P2pOdaApp {
                     );
                 }
                 RoomEvent::MediaReceived(pkt) => match pkt.kind {
+                    MediaKind::AudioOpus => {
+                        if self.audio_out.is_none() {
+                            self.audio_out = AudioOutput::start().ok();
+                        }
+                        if let Some(out) = &self.audio_out {
+                            out.push_opus(&pkt.payload);
+                        }
+                    }
                     MediaKind::AudioAdpcm => {
                         if self.audio_out.is_none() {
                             self.audio_out = AudioOutput::start().ok();
@@ -424,9 +446,22 @@ impl P2pOdaApp {
                             out.push_adpcm(&pkt.payload);
                         }
                     }
+                    MediaKind::CameraH264(_) | MediaKind::ScreenH264(_) => {
+                        if !self.peer_decoders.contains_key(&pkt.sender_id) {
+                            if let Ok(dec) = SimulcastH264Codec::new() {
+                                self.peer_decoders.insert(pkt.sender_id.clone(), dec);
+                            }
+                        }
+                        if let Some(dec) = self.peer_decoders.get_mut(&pkt.sender_id) {
+                            if let Ok(Some(frame)) = dec.decode(&pkt.payload) {
+                                let key = format!("peer_{}", pkt.sender_id);
+                                self.update_texture(ctx, &key, &frame);
+                            }
+                        }
+                    }
                     MediaKind::CameraFrame(_) | MediaKind::ScreenFrame(_) => {
-                        let codec = SimulcastJpegCodec;
-                        if let Ok(frame) = codec.decode(&pkt.payload) {
+                        let mut codec = SimulcastJpegCodec;
+                        if let Ok(Some(frame)) = codec.decode(&pkt.payload) {
                             let key = format!("peer_{}", pkt.sender_id);
                             self.update_texture(ctx, &key, &frame);
                         }
@@ -456,7 +491,7 @@ impl P2pOdaApp {
                         let pkt = MediaPacket {
                             sender_id: node.endpoint_id().to_string(),
                             sender_name: self.display_name.clone(),
-                            kind: MediaKind::AudioAdpcm,
+                            kind: MediaKind::AudioOpus,
                             seq: self.media_seq,
                             width: 0,
                             height: 0,
@@ -683,6 +718,10 @@ impl eframe::App for P2pOdaApp {
         // ALT PANEL: Medya Kontrolleri
         egui::TopBottomPanel::bottom("media_controls").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let mut denoise = self.denoise_enabled.load(Ordering::Relaxed);
+                if ui.checkbox(&mut denoise, "Gürültü Engelleme (RNNoise)").changed() {
+                    self.denoise_enabled.store(denoise, Ordering::Relaxed);
+                }
                 let mic_lbl = if self.audio_in.is_some() {
                     "Mikrofonu Kapat"
                 } else {

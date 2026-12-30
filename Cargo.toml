@@ -33,8 +33,11 @@ iroh-gossip = "0.103"
 if-addrs = "0.13"
 igd-next = "0.16"
 
-# Medya
+# Medya (Opus saf Rust backend-mousiki + RNNoise gürültü engelleme + OpenH264 video)
 cpal = "0.18"
+opus2 = { version = "0.4", features = ["bundled", "static"] }
+nnnoiseless = "0.5"
+openh264 = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 nokhwa = { version = "0.10", features = ["input-native"] }
 xcap = "0.11"

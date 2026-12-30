@@ -24,11 +24,17 @@ pub enum VideoLayer {
 /// Medya paket tipi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaKind {
-    /// 16 kHz mono IMA-ADPCM ses karesi (yalnızca VAD konuşma algıladığında gönderilir).
+    /// 48 kHz mono Opus ses karesi (~20 kbps, 20 ms, RNNoise + VAD/DTX).
+    AudioOpus,
+    /// Yedek 16 kHz mono IMA-ADPCM ses karesi.
     AudioAdpcm,
-    /// Kamera JPEG/video karesi.
+    /// Kamera H.264 Annex-B karesi.
+    CameraH264(VideoLayer),
+    /// Ekran paylaşımı H.264 Annex-B karesi.
+    ScreenH264(VideoLayer),
+    /// Yedek kamera JPEG karesi.
     CameraFrame(VideoLayer),
-    /// Ekran paylaşımı karesi.
+    /// Yedek ekran JPEG karesi.
     ScreenFrame(VideoLayer),
 }
 

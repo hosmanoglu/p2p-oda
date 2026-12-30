@@ -50,3 +50,7 @@ Bir yapı kapsam dışına çıktığında Rust onun `drop(&mut self)` metodunu 
 
 ## 8. `async move` ve Sahiplik Taşınması
 `tokio::spawn(async move { ... })` bloğu dışarıdaki değişkenlerin sahipliğini içine taşır (`move`). Bloğun dışında da aynı veriye (örneğin `offer.name`) ihtiyacımız varsa taşımadan önce `let offer_name = offer.name.clone();` ile küçük alanı kopyalarız.
+
+## 9. `AtomicBool` ve `Box<T>` (Yığın Bellek)
+- **`AtomicBool`**: Kilit (`Mutex`) kullanmadan iki farklı iş parçacığı (ör. UI ve mikrofon ses akışı) arasında `true`/`false` bayrağı paylaşmamızı sağlar. Arayüzdeki "Gürültü Engelleme (RNNoise)" kutusu mikrofona sıfır gecikmeyle bu şekilde haber verir.
+- **`Box<T>`**: RNNoise'ın `DenoiseState` yapısı büyük bir sinir ağı durumu tutar. `Box<DenoiseState>` onu stack yerine heap'te (yığın) saklayarak stack taşmasını önler.

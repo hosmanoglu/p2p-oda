@@ -23,3 +23,9 @@
   - `cargo build --release --bin p2p-oda --bin p2p-oda-cli` başarıyla tamamlandı (`p2p-oda`: 16 MB, `p2p-oda-cli`: 11 MB).
   - `scripts/bundle-mac.sh` ile Apple Silicon `dist/p2p-oda.app` (16 MB) üretildi; `Info.plist` içine Kamera, Mikrofon, Ekran Kaydı ve Yerel Ağ izin açıklamaları eklendi.
   - Windows `.exe` (`x86_64-pc-windows-msvc`) ve macOS `.app` üretimi için `.github/workflows/release.yml` GitHub Actions iş akışı eklendi (`x86_64-pc-windows-gnu` hedefi rustup'a eklendi; lokal cross-compile için `brew install mingw-w64` gerekir, tam MSVC Windows `.exe` için GitHub Actions önerilir).
+
+- **Medya Yükseltmesi (Opus + RNNoise + OpenH264)**:
+  - Ses: `opus2 0.4` (`bundled`+`static` resmi Xiph `libopus`) ile 48 kHz mono, 20 kbps, 20 ms, DTX+FEC'e geçildi (`ImaAdpcmCodec` yedek olarak korundu).
+  - Gürültü Engelleme: `nnnoiseless 0.5.2` (saf Rust RNNoise, 48 kHz / 480 örnek) eklendi; VAD temizlenmiş sinyal üzerinde çalışır, UI'da canlı aç/kapa eklendi (varsayılan açık).
+  - Video: `openh264 0.9.10` (Cisco BSD H.264) ile Simulcast (`Thumbnail` 160x90 ~45 kbps, `Active` 640x360 ~350 kbps / ekran 1280x720 ~600 kbps) ve her peer için ayrı çözücü eklendi.
+  - `cargo test --workspace`: **12/12 test geçti**.

@@ -44,3 +44,18 @@ Türk ISS'lerinde (TTNET, Superonline, TurkNet vb.) IPv4 tarafında CGNAT yaygı
 - **Kamera**: `nokhwa` (macOS AVFoundation, Windows Media Foundation) + testler için sahte desen üreteci (`MockVideoSource`).
 - **Ekran Paylaşımı**: `xcap` (macOS ScreenCaptureKit/CoreGraphics, Windows DXGI).
 - **Video Kodlama**: `VideoCodec` trait'i arkasında iki katmanlı (Simulcast) kodlama: `Thumbnail` (160x90, ~3 fps) ve `Active` (640x360, ~15 fps / ekran 1280x720). Düşük CPU ve kolay cross-compile için önce saf Rust JPEG (`image` crate) katmanı; donanım hızlandırma (macOS VideoToolbox / Windows Media Foundation) ve `openh264` aynı trait'e takılabilir olarak tasarlandı.
+
+## 5. Medya Yükseltmeleri (Opus + RNNoise + OpenH264)
+
+### Ses: `opus2` (statik, gömülü `libopus`) + `nnnoiseless` (RNNoise)
+- **Neden `opus2` (`bundled` + `static`)?** Saf Rust `backend-mousiki` (mousiki 0.2.1) test sırasında CELT kodlayıcıda iç hata (panic) verdi; resmi Xiph `libopus` C kaynağını `cmake` ile statik gömen `opus2` (`features = ["bundled", "static"]`) seçildi. Böylece hem macOS `.app` hem Windows `.exe` harici `.dylib`/`.dll` gerektirmez.
+- **Profil**: 48 kHz mono, 20 ms kare (960 örnek), **20 kbps** (16–24 kbps hedef aralığı), VoIP modu, VBR + DTX + In-band FEC.
+- **Gürültü Engelleme**: Saf Rust `nnnoiseless 0.5.2` (RNNoise), 48 kHz / 480 örnek (10 ms) karelerle mikrofon yolunda çalışır; VAD her zaman gürültü bastırılmış sinyal üzerinden karar verir. Arayüzden açılıp kapatılabilir (varsayılan açık).
+- **Yedek**: `ImaAdpcmCodec`, `AudioCodec` trait arkasında geriye dönük uyumluluk için korunur.
+
+### Video: `openh264` (Cisco OpenH264, BSD)
+- **Profil**: Simulcast iki katman — `Thumbnail` (160x90, ~45 kbps, 3 fps), `Active` kamera (640x360, ~350 kbps, 15 fps), `Active` ekran (1280x720, ~600 kbps, 8 fps).
+- **Donanım Hızlandırma Notu**: macOS VideoToolbox ve Windows Media Foundation için güvensiz (unsafe) Objective-C/COM FFI katmanı yerine, hem macOS Apple Silicon hem Windows MSVC'de sıfır ek kurulumla derlenen BSD lisanslı Cisco `openh264 0.9.10` seçildi. `VideoCodec` trait'i sayesinde ileride VideoToolbox / Media Foundation doğrudan takılabilir.
+
+### GitHub Actions Ücret Notu
+- **Ücretsizdir**: GitHub Actions, herkese açık (public) repolarda sınırsız ücretsizdir; özel (private) repolarda da aylık 2.000 dakika ücretsiz kota vardır (bir Windows `.exe` derlemesi ~5–8 dakika sürer).
