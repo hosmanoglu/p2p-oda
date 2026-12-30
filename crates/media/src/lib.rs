@@ -4,3 +4,5 @@ pub mod audio;
 pub mod camera;
 pub mod screen;
 pub mod video;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;

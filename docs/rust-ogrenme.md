@@ -54,3 +54,8 @@ Bir yapı kapsam dışına çıktığında Rust onun `drop(&mut self)` metodunu 
 ## 9. `AtomicBool` ve `Box<T>` (Yığın Bellek)
 - **`AtomicBool`**: Kilit (`Mutex`) kullanmadan iki farklı iş parçacığı (ör. UI ve mikrofon ses akışı) arasında `true`/`false` bayrağı paylaşmamızı sağlar. Arayüzdeki "Gürültü Engelleme (RNNoise)" kutusu mikrofona sıfır gecikmeyle bu şekilde haber verir.
 - **`Box<T>`**: RNNoise'ın `DenoiseState` yapısı büyük bir sinir ağı durumu tutar. `Box<DenoiseState>` onu stack yerine heap'te (yığın) saklayarak stack taşmasını önler.
+
+## 10. `unsafe`, FFI ve `#[cfg(...)]`
+- **FFI (Foreign Function Interface):** Rust dışındaki (C/Objective-C) kütüphaneleri çağırmaktır. Apple'ın CoreMedia fonksiyonları (`CMSampleBufferCreateReady` gibi) `unsafe extern` olarak gelir; derleyici işaretçilerin geçerliliğini bilemez.
+- **`unsafe`:** Bu bloklarda sorumluluk geliştiriciye geçer. Her `unsafe` bloğunun üstüne neden güvenli olduğunu yazan bir `// SAFETY:` yorumu koyduk (ör. bellek, CoreMedia nesnesi düşürülene kadar canlı kalır).
+- **`#[cfg(target_os = "macos")]`:** Kodu yalnızca belirli platformda derler. Böylece VideoToolbox kodu Windows derlemesine hiç girmez ve Windows openh264 kullanır.

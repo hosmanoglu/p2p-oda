@@ -12,7 +12,7 @@ use p2p_oda_core::ticket::{AnswerTicket, RoomTicket};
 use p2p_oda_media::audio::{AudioInput, AudioOutput, EncodedAudioFrame};
 use p2p_oda_media::camera::CameraCapture;
 use p2p_oda_media::screen::ScreenCapture;
-use p2p_oda_media::video::{SimulcastH264Codec, SimulcastJpegCodec, VideoCodec, VideoFrame, generate_test_pattern};
+use p2p_oda_media::video::{AdaptiveH264Codec, SimulcastJpegCodec, VideoCodec, VideoFrame, generate_test_pattern};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -75,8 +75,8 @@ struct P2pOdaApp {
     media_seq: u32,
 
     // H.264 kodlayıcı (yerel) ve her uzak peer için ayrı H.264 çözücü
-    video_encoder: Option<SimulcastH264Codec>,
-    peer_decoders: HashMap<String, SimulcastH264Codec>,
+    video_encoder: Option<AdaptiveH264Codec>,
+    peer_decoders: HashMap<String, AdaptiveH264Codec>,
 
     // Ekranda gösterilen dokular (yerel + uzak peer'lar)
     textures: HashMap<String, egui::TextureHandle>,
@@ -120,7 +120,7 @@ impl P2pOdaApp {
             test_pattern_on: false,
             last_pattern_tick: Instant::now(),
             media_seq: 0,
-            video_encoder: SimulcastH264Codec::new().ok(),
+            video_encoder: AdaptiveH264Codec::new().ok(),
             peer_decoders: HashMap::new(),
             textures: HashMap::new(),
         }
@@ -448,7 +448,7 @@ impl P2pOdaApp {
                     }
                     MediaKind::CameraH264(_) | MediaKind::ScreenH264(_) => {
                         if !self.peer_decoders.contains_key(&pkt.sender_id) {
-                            if let Ok(dec) = SimulcastH264Codec::new() {
+                            if let Ok(dec) = AdaptiveH264Codec::new() {
                                 self.peer_decoders.insert(pkt.sender_id.clone(), dec);
                             }
                         }

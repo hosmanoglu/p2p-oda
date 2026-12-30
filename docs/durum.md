@@ -29,3 +29,5 @@
   - Gürültü Engelleme: `nnnoiseless 0.5.2` (saf Rust RNNoise, 48 kHz / 480 örnek) eklendi; VAD temizlenmiş sinyal üzerinde çalışır, UI'da canlı aç/kapa eklendi (varsayılan açık).
   - Video: `openh264 0.9.10` (Cisco BSD H.264) ile Simulcast (`Thumbnail` 160x90 ~45 kbps, `Active` 640x360 ~350 kbps / ekran 1280x720 ~600 kbps) ve her peer için ayrı çözücü eklendi.
   - `cargo test --workspace`: **12/12 test geçti**.
+
+- **Donanım video (macOS VideoToolbox):** `videotoolbox 0.23` ile H.264 donanım kodlayıcı + çözücü eklendi, `AdaptiveH264Codec` ile `VideoCodec` trait'ine bağlandı (hata/Windows -> openh264). Çapraz uyumluluk iki yönde test edildi. Release ölçümde kodlama CPU'su ~10 kat düştü.

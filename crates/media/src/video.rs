@@ -140,6 +140,119 @@ impl VideoCodec for SimulcastH264Codec {
     }
 }
 
+
+/// Simulcast katmanına göre hedef boyut (çift sayı, en az 16).
+pub fn layer_target_size(frame: &VideoFrame, layer: VideoLayer, is_screen: bool) -> (u32, u32) {
+    let (max_w, max_h) = match (layer, is_screen) {
+        (VideoLayer::Thumbnail, _) => (160u32, 90u32),
+        (VideoLayer::Active, false) => (640u32, 360u32),
+        (VideoLayer::Active, true) => (1280u32, 720u32),
+    };
+    let w = (frame.width.min(max_w) & !1).max(16);
+    let h = (frame.height.min(max_h) & !1).max(16);
+    (w, h)
+}
+
+/// Kareyi hedef boyuta getirip RGBA döndürür.
+pub fn resize_rgba(frame: &VideoFrame, w: u32, h: u32) -> Result<Vec<u8>> {
+    if frame.width == w && frame.height == h {
+        if frame.rgba.len() != (w * h * 4) as usize {
+            anyhow::bail!("Geçersiz RGBA kare boyutu");
+        }
+        return Ok(frame.rgba.clone());
+    }
+    let img: RgbaImage = ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.clone())
+        .context("Geçersiz RGBA kare boyutu")?;
+    Ok(image::imageops::resize(&img, w, h, FilterType::Triangle).into_raw())
+}
+
+/// Uyarlanabilir H.264 codec: macOS'ta önce VideoToolbox (donanım), hata olursa
+/// veya diğer platformlarda openh264 (yazılım). Çözücü tarafında da aynı mantık.
+pub struct AdaptiveH264Codec {
+    software: SimulcastH264Codec,
+    #[cfg(target_os = "macos")]
+    vt_encoder: Option<crate::videotoolbox::VtEncoder>,
+    #[cfg(target_os = "macos")]
+    vt_decoder: Option<crate::videotoolbox::VtDecoder>,
+    hardware_encode_active: bool,
+}
+
+impl AdaptiveH264Codec {
+    pub fn new() -> Result<Self> {
+        let software = SimulcastH264Codec::new()?;
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                software,
+                vt_encoder: Some(crate::videotoolbox::VtEncoder::new()),
+                vt_decoder: Some(crate::videotoolbox::VtDecoder::new()),
+                hardware_encode_active: true,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Self {
+                software,
+                hardware_encode_active: false,
+            })
+        }
+    }
+
+    /// Kodlama şu an donanım (VideoToolbox) ile mi yapılıyor?
+    pub fn is_hardware_encode(&self) -> bool {
+        self.hardware_encode_active
+    }
+
+    /// Arayüzde gösterilecek kısa codec adı.
+    pub fn backend_label(&self) -> &'static str {
+        if self.hardware_encode_active {
+            "H.264 (VideoToolbox donanım)"
+        } else {
+            "H.264 (openh264 yazılım)"
+        }
+    }
+}
+
+impl VideoCodec for AdaptiveH264Codec {
+    fn encode(
+        &mut self,
+        frame: &VideoFrame,
+        layer: VideoLayer,
+        is_screen: bool,
+    ) -> Result<(Vec<u8>, u16, u16)> {
+        #[cfg(target_os = "macos")]
+        if let Some(vt) = self.vt_encoder.as_mut() {
+            let (w, h) = layer_target_size(frame, layer, is_screen);
+            let thumb = layer == VideoLayer::Thumbnail;
+            let result = resize_rgba(frame, w, h)
+                .and_then(|rgba| vt.encode_rgba(&rgba, w, h, thumb, is_screen));
+            match result {
+                Ok(bits) => return Ok((bits, w as u16, h as u16)),
+                Err(e) => {
+                    eprintln!("VideoToolbox kodlama başarısız, openh264'e geçiliyor: {e}");
+                    self.vt_encoder = None;
+                    self.hardware_encode_active = false;
+                }
+            }
+        }
+        self.software.encode(frame, layer, is_screen)
+    }
+
+    fn decode(&mut self, encoded: &[u8]) -> Result<Option<VideoFrame>> {
+        #[cfg(target_os = "macos")]
+        if let Some(vt) = self.vt_decoder.as_mut() {
+            match vt.decode_annexb(encoded) {
+                Ok(frame) => return Ok(frame),
+                Err(e) => {
+                    eprintln!("VideoToolbox çözme başarısız, openh264'e geçiliyor: {e}");
+                    self.vt_decoder = None;
+                }
+            }
+        }
+        self.software.decode(encoded)
+    }
+}
+
 /// Yedek saf Rust JPEG video codec'i (eski paket uyumluluğu için korunur).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SimulcastJpegCodec;

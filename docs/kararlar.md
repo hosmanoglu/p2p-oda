@@ -59,3 +59,12 @@ Türk ISS'lerinde (TTNET, Superonline, TurkNet vb.) IPv4 tarafında CGNAT yaygı
 
 ### GitHub Actions Ücret Notu
 - **Ücretsizdir**: GitHub Actions, herkese açık (public) repolarda sınırsız ücretsizdir; özel (private) repolarda da aylık 2.000 dakika ücretsiz kota vardır (bir Windows `.exe` derlemesi ~5–8 dakika sürer).
+
+## 6. Donanım Video Kodlama: macOS VideoToolbox
+- **Seçim:** `videotoolbox 0.23` (doom-fish, güvenli sarmalayıcı) + `apple-cf 0.12` (CoreMedia/CoreVideo/IOSurface). `objc2-video-toolbox` daha düşük seviyeli ham bağlama sunar; güvenli sarmalayıcı daha az `unsafe` gerektirdiği için tercih edildi.
+- **Koşullu derleme:** `videotoolbox` ve `apple-cf` yalnızca `[target.'cfg(target_os = "macos")'.dependencies]` altında; `videotoolbox.rs` modülü `#[cfg(target_os = "macos")]` ile derlenir. Windows'ta bu bağımlılıklar hiç derlenmez.
+- **Uyarlanabilir codec:** `AdaptiveH264Codec` macOS'ta önce VideoToolbox'ı dener; oturum açılamazsa veya kodlama/çözme hata verirse otomatik olarak `openh264`'e düşer. Windows'ta doğrudan openh264.
+- **Uyumluluk:** VideoToolbox çıktısı AVCC (uzunluk önekli) gelir; ağda openh264 ile uyumlu **Annex-B** kullanılır ve her anahtar kareye SPS/PPS eklenir. Çapraz test: VT -> openh264 ve openh264 -> VT iki yönde de çözüldü.
+- **Düşük gecikme:** real-time açık, kare yeniden sıralama (B-frame) kapalı, GOP openh264 ile aynı (thumbnail 15, kamera 30, ekran 24). Simulcast katmanları ve bitrate'ler değişmedi (45 / 350 / 600 kbps).
+- **Bağlama notu:** `apple-cf` Swift köprüleri içerdiği için `crates/media/build.rs`, bağlayıcıya Swift uyumluluk kütüphanesi dizinini (`xcode-select -p`/usr/lib/swift/macosx) ekler.
+- **Ölçüm (release, 640x360, 120 kare kodlama, işlemci zamanı):** VideoToolbox 0.033 s, openh264 0.322 s (~10 kat daha az CPU). Duvar saati 0.253 s / 0.323 s.
