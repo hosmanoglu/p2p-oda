@@ -1,0 +1,14 @@
+---
+description: Minimal kod ve anti-overengineering kuralı (DietrichGebert/ponytail esinli)
+globs: ["crates/**/*.rs"]
+---
+
+# Minimal Kod Kuralı (Ponytail İlkesi)
+
+> En iyi kod, hiç yazmak zorunda kalmadığın koddur.
+
+- Yeni bir soyutlama/trait/yardımcı katman eklemeden önce mevcut `core`/`media` yapılarının yetip yetmediğini kontrol et.
+- Bir fonksiyon 4'ten fazla parametreye ulaşırsa config/struct parametresine topla.
+- Yalnızca 1 yerde kullanılan tek seferlik wrapper yazma.
+- Riskli mantık (ağ protokolü, bilet çözme, codec, yönlendirici, BLAKE3 doğrulama) mutlaka en az bir birim testle birlikte gelir.
+- Gereksiz `.clone()` ve bellek kopyasından kaçın; `Arc`, `Bytes` ve ödünç alma (`&T`) kullan.

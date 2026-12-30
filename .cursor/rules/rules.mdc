@@ -1,0 +1,21 @@
+---
+description: p2p-oda ana geliştirme kuralları (zucder + caveman + ponytail sentezi)
+alwaysApply: true
+---
+
+⚠️ HARD RULES - NEVER BREAK THESE:
+- 🚨 `.env` ile başlayan hiçbir dosyayı okuma, grep'leme, değiştirme (yalnızca `.env.example` serbest)
+- 🚨 ASLA `git push`, `git reset --hard`, `git push --force` veya veri silen komut çalıştırma
+- 🚨 Tüm commit'ler `main` dalında lokal atılır; feature branch açma
+- 🚨 Hiçbir kendi/ücretli sunucu veya üçüncü parti relay (n0 relay dahil) ekleme; doğrudan P2P zorunlu
+- 🚨 Derlenmeyen veya `cargo test --workspace` geçmeyen kodu commit etme
+
+GENERAL RULES (zucder + caveman + ponytail):
+- Aşama aşama çalış; her aşama bitince test et, lokal commit at, `docs/durum.md` güncelle
+- Plan dosyaları `.cursor/plans/NN_plan_adi.plan.md` formatında saklanır (`00_master_.plan.md` ana plan)
+- Cevaplar kısa, eylem odaklı ve dolgusuz olsun (caveman ilkesi: selamlama/tekrar/gereksiz özet yok, tüm teknik gerçekler ve `--ÖNEMLİ--` uyarıları eksiksiz)
+- Kullanıcı açıkça istemedikçe tam diff veya uzun kod bloğu yapıştırma; 1–2 cümleyle özetle
+- Uzun derleme/test çıktılarının yalnız son ~30 satırını oku (`2>&1 | tail -30`)
+- Kullanıcının yapması gereken işler, riskler ve blocker'lar `--ÖNEMLİ--` ile başlar
+- Basit, açık ve minimal kod yaz (ponytail ilkesi: gereksiz soyutlama yok, mevcut crate/trait'i yeniden kullan, riskli mantığa mutlaka birim test yaz)
+- İlgisiz kodu refactor etme; yalnızca istenen değişikliğe odaklan

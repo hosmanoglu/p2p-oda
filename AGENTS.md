@@ -1,19 +1,15 @@
 # p2p-oda — Geliştirme Kılavuzu
 
-Bu repo, Rust ile yazılmış tamamen sunucusuz (backend'siz) P2P masaüstü görüşme uygulamasıdır.
+Rust ile yazılmış, tamamen sunucusuz (backend'siz) P2P masaüstü görüşme uygulaması.
 
 ## Temel İlkeler
-- **Sıfır Sunucu**: Kendi sunucumuz, n0 public relay veya ücretli/ücretsiz relay kullanılmaz. Yalnızca doğrudan client-to-client bağlantılar (IPv6 öncelikli, UPnP/NAT-PMP, isteğe bağlı halka açık STUN ile dış IP tespiti, iki yönlü bilet ile hole punch, LAN keşfi ve odadaki erişilebilir peer üzerinden aktarma).
-- **Düşük Kaynak**: Az CPU ve RAM tüketimi önceliklidir. Gereksiz bellek kopyasından kaçın, `Bytes` ve `Arc` kullan.
-- **Öğretici Yaklaşım**: Hüseyin Rust öğreniyor. Her önemli adımda kullanılan Rust kavramını 2-3 cümleyle Türkçe olarak `docs/rust-ogrenme.md` dosyasına ekle.
-- **Güvenlik**: `.env*` dosyalarını asla okuma veya ekleme (yalnızca `.env.example` serbest).
-- **Git**: Asla `git push` yapma. `main` dalında temiz lokal commit'ler at, feature branch açma.
+- **Sıfır Sunucu**: Kendi sunucumuz, n0 public relay veya üçüncü parti relay yok. Öncelik: Global IPv6 -> UPnP -> isteğe bağlı halka açık STUN (yalnızca dış IP tespiti) -> iki yönlü Offer/Answer bilet ile hole punch -> LAN keşfi -> Peer üzerinden aktarma.
+- **Medya**: Ses `opus2` (statik gömülü `libopus`, 48 kHz mono, 20 kbps, 20 ms, DTX+FEC) + `nnnoiseless` (RNNoise gürültü engelleme) + VAD; Video `openh264` (Cisco BSD H.264 Simulcast); Kamera `nokhwa`; Ekran `xcap`.
+- **Minimal Kod & Token Ekonomisi**: `zucder`, `caveman` ve `ponytail` ilkeleri `.cursor/rules/` ve `.cursor/skills/` altında uygulanır.
+- **Öğretici Yaklaşım**: Yeni Rust kavramları 2–3 cümle Türkçe ile `docs/rust-ogrenme.md`'ye eklenir.
+- **Güvenlik & Git**: `.env*` yasak (yalnızca `.env.example`), `git push` yasak, yalnızca `main`'de lokal commit.
 
-## Workspace Yapısı
-- `crates/core` (`p2p_oda_core`): P2P ağ, oda bileti, IPv6/UPnP/STUN/LAN keşfi, gossip yazışma/durum, dosya aktarımı, 50-kişi yönlendirici.
-- `crates/media` (`p2p_oda_media`): Ses (`cpal` + VAD + ADPCM), kamera (`nokhwa`), ekran paylaşımı (`xcap`), simulcast video katmanları.
-- `crates/app` (`p2p_oda_app`): `egui`/`eframe` masaüstü arayüzü (`p2p-oda`) ve test/komut satırı aracı (`p2p-oda-cli`).
-
-## Kural ve Skill Dosyaları
-- `.cursor/rules/`: Rust kod stili, performans, commit/test ve Rust öğretme kuralları.
-- `.cursor/skills/`: `build-mac` ve `build-windows` derleme yönergeleri.
+## Workspace
+- `crates/core` (`p2p_oda_core`): Sunucusuz P2P ağ (`iroh` RelayMode::Disabled + `iroh-gossip`), bilet, IPv6/UPnP/STUN/LAN keşfi, BLAKE3 dosya aktarımı, 50-kişi yönlendirici.
+- `crates/media` (`p2p_oda_media`): `cpal` + `nnnoiseless` + `opus2` ses, `nokhwa` kamera, `xcap` ekran, `openh264` Simulcast video.
+- `crates/app` (`p2p_oda_app`): `egui`/`eframe` masaüstü arayüzü (`p2p-oda`) ve CLI (`p2p-oda-cli`).
