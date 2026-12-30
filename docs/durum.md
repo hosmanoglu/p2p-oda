@@ -18,3 +18,8 @@
 - **Aşama a–f (Uygulama — `p2p-oda` GUI + `p2p-oda-cli` CLI)**:
   - `egui`/`eframe 0.31` ile saf Rust masaüstü arayüzü yazıldı: Oda Oluştur, Biletle Katıl, İki Yönlü Hole Punch (Answer), STUN/UPnP aç-kapa, Katılımcı listesinde bağlantı türü rozeti (`IPv6 Doğrudan`, `UPnP`, `LAN`, `Hole Punch`, `Peer Üzerinden`), yazışma, BLAKE3 dosya paylaşımı/indirme, Mikrofon+VAD seviye çubuğu, Kamera, Ekran Paylaşımı ve donanımsız Test Deseni.
   - İki ayrı process ile canlı CLI testi yapıldı: Hüseyin'in Mac'inde global IPv6 (`2a00:1d35:...`) otomatik keşfedildi, iki process sunucusuz **IPv6 Doğrudan** bağlanıp yazıştı.
+
+- **Aşama g (Paketleme — macOS `.app` ve Windows `.exe` taslağı)**:
+  - `cargo build --release --bin p2p-oda --bin p2p-oda-cli` başarıyla tamamlandı (`p2p-oda`: 16 MB, `p2p-oda-cli`: 11 MB).
+  - `scripts/bundle-mac.sh` ile Apple Silicon `dist/p2p-oda.app` (16 MB) üretildi; `Info.plist` içine Kamera, Mikrofon, Ekran Kaydı ve Yerel Ağ izin açıklamaları eklendi.
+  - Windows `.exe` (`x86_64-pc-windows-msvc`) ve macOS `.app` üretimi için `.github/workflows/release.yml` GitHub Actions iş akışı eklendi (`x86_64-pc-windows-gnu` hedefi rustup'a eklendi; lokal cross-compile için `brew install mingw-w64` gerekir, tam MSVC Windows `.exe` için GitHub Actions önerilir).
