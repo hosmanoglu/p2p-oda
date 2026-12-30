@@ -1,0 +1,10 @@
+---
+description: Hüseyin için Rust öğretme kuralı
+alwaysApply: true
+---
+
+# Rust Öğretme Kuralı
+
+- Hüseyin Rust'ı bu projeyle öğreniyor.
+- Yeni bir Rust kavramı (ownership, borrowing, Result, Option, async/tokio, trait, crate, workspace, Arc/Mutex, channel vb.) kullanıldığında 2-3 cümleyle sade Türkçe açıkla ve `docs/rust-ogrenme.md` dosyasına ekle.
+- Gereksiz uzun teori yazma; doğrudan bu projedeki gerçek koddan 3-5 satırlık örnek ver.

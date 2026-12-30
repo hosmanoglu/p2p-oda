@@ -1,0 +1,36 @@
+# Rust Öğrenme Notları (p2p-oda)
+
+Bu dosya, `p2p-oda` projesini geliştirirken kullandığımız Rust kavramlarını kısa ve pratik Türkçe örneklerle özetler.
+
+## 1. Cargo Workspace ve Crate
+Rust'ta her kütüphane veya çalıştırılabilir programa **crate** denir. **Workspace**, birden fazla crate'i tek bir `Cargo.toml` altında toplayıp ortak bağımlılıkları ve tek bir `target/` derleme klasörünü paylaşmasını sağlar.
+```toml
+[workspace]
+members = ["crates/core", "crates/media", "crates/app"]
+```
+Bu projede ağ mantığını `core`, ses/görüntüyü `media`, arayüzü `app` crate'ine ayırdık; böylece arayüz olmadan da ağ çekirdeğini test edebiliyoruz.
+
+## 2. `Result<T, E>` ve `?` Operatörü
+Rust'ta istisna (exception) yoktur; hata verebilecek her işlem `Result<Başarı, Hata>` döndürür. Satır sonundaki `?` operatörü "hata varsa fonksiyonu hemen bu hatayla sonlandır, yoksa değeri al" demektir.
+```rust
+let socket = UdpSocket::bind("0.0.0.0:0").await?;
+```
+Bu sayede hiçbir hata sessizce yutulmaz.
+
+## 3. Ownership (Sahiplik) ve Borrowing (Ödünç Alma)
+Rust'ta her değerin tek bir sahibi vardır; sahip kapsam dışına çıkınca bellek çöp toplayıcı (GC) olmadan otomatik temizlenir. Değeri taşımadan sadece okumak için `&T` (referans), değiştirmek için `&mut T` ile ödünç alırız.
+```rust
+pub async fn download_file(&self, offer: &FileOffer, dest_path: &Path) -> Result<u64>
+```
+Burada `offer` ve `dest_path` kopyalanmadan ödünç alınır; bellek ve CPU tasarrufu sağlar.
+
+## 4. `async` / `await` ve `tokio`
+Ağ ve dosya G/Ç işlemlerinde işlemciyi boşa bekletmemek için `async fn` kullanılır. `tokio` çalışma zamanı (runtime), binlerce eşzamanlı görevi (`tokio::spawn`) az sayıda işletim sistemi iş parçacığında verimli biçimde yürütür.
+```rust
+tokio::spawn(async move {
+    while let Some(ev) = receiver.next().await { /* ... */ }
+});
+```
+
+## 5. `Arc<RwLock<T>>` ve `broadcast` Kanalı
+Birden fazla async görevin aynı veriyi güvenle paylaşması için `Arc` (Atomic Reference Counting — paylaşımlı sahiplik) ve `RwLock` (aynı anda çoklu okuma, tekil yazma kilidi) birlikte kullanılır. `tokio::sync::broadcast` ise ağdan gelen olayları hem CLI hem GUI'ye kopyasız haber vermek için kullanılır.

@@ -1,0 +1,12 @@
+---
+description: Düşük CPU/RAM ve 50 kişi ölçekleme performans kuralları
+globs: ["crates/**/*.rs"]
+---
+
+# Verimlilik ve Performans Kuralları
+
+- **RAM Hedefi**: Boşta < 50 MB, aktif görüşmede mümkün olduğunca düşük (WebView yok, saf `egui`).
+- **Ses**: VAD (konuşan algılama) olmadan sessizlik paketi gönderme. Varsayılan 16 kHz mono düşük bitrate kodlama.
+- **Video/Ekran**: Tam mesh yasak. Abonelik (subscription) modeli kullan; aynı anda en fazla 4 aktif video + 1 ekran paylaşımı. Grid için düşük çözünürlüklü `Thumbnail` katmanı gönder.
+- **UI**: `egui` sadece olay/kare geldiğinde yeniden çizim tetiklesin; boşta 60 FPS spin-loop yapma.
+- **Release Profili**: Workspace `Cargo.toml` içinde `opt-level = 3`, `lto = "thin"`, `strip = true` kullan.

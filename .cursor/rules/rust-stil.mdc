@@ -1,0 +1,12 @@
+---
+description: p2p-oda Rust kod stili ve güvenlik kuralları
+globs: ["**/*.rs", "**/Cargo.toml"]
+---
+
+# Rust Kod Stili
+
+- `cargo fmt` ve `cargo clippy` uyarılarını temiz tut.
+- Üretim kodunda `.unwrap()` ve `.expect()` kullanma; `anyhow::Result` veya `thiserror` ile hata döndür. (Testlerde `.unwrap()` serbest.)
+- Bloklayıcı (blocking) G/Ç işlemlerini `tokio` async task'leri içinde doğrudan çağırma; `tokio::task::spawn_blocking` kullan.
+- Her public struct/trait ve önemli fonksiyona 1-2 cümlelik Türkçe doc yorumu (`///`) ekle.
+- Büyük veri tamponlarında (`Vec<u8>`) klonlama yerine `bytes::Bytes` veya `Arc<[u8]>` tercih et.

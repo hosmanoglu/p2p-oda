@@ -1,0 +1,12 @@
+---
+description: Commit ve test kuralları
+alwaysApply: true
+---
+
+# Commit ve Test Kuralları
+
+- **Asla `git push` yapma.** Tüm commit'ler `main` dalında lokal olarak atılır.
+- Her aşama sonunda `cargo check --workspace` ve `cargo test --workspace` çalıştır; derlenmeyen kodu commit etme.
+- Commit mesajları kısa ve Türkçe olsun: `feat(core): ...`, `feat(media): ...`, `feat(app): ...`, `docs: ...`.
+- Her aşama bitiminde `docs/durum.md` dosyasını güncelle.
+- Uzun derleme loglarının tamamını okuma; `2>&1 | tail -30` ile özet kontrol et.

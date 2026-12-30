@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/media",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+base64 = "0.22"
+blake3 = "1"
+rand = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-lite = "2"
+
+# P2P Ağ (Relay ve n0 DNS kapalı, saf doğrudan QUIC + Gossip)
+iroh = "1.7"
+iroh-gossip = "0.103"
+
+# Ağ adres keşfi (IPv6/LAN arayüzleri + UPnP)
+if-addrs = "0.13"
+igd-next = "0.16"
+
+# Medya
+cpal = "0.18"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+nokhwa = { version = "0.10", features = ["input-native"] }
+xcap = "0.11"
+
+# Masaüstü Arayüzü (saf Rust, düşük RAM)
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

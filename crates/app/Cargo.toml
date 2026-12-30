@@ -1,0 +1,24 @@
+[package]
+name = "p2p-oda-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "p2p-oda"
+path = "src/main.rs"
+
+[[bin]]
+name = "p2p-oda-cli"
+path = "src/cli.rs"
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+p2p-oda-core = { path = "../core" }
+p2p-oda-media = { path = "../media" }
