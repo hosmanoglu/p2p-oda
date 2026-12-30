@@ -64,3 +64,14 @@ Eğer iki tarafta da `2001:...` veya `2a02:...` gibi bir adres çıkıyorsa **gl
 
 ### Not: İki Taraf da IPv6'sız ve Simetrik CGNAT Arkasındaysa
 Doğrudan bağlantı fiziksel olarak kurulamaz. Bu durumda IPv6'lı veya UPnP'li üçüncü bir arkadaş odaya katıldığında, uygulama o kişiyi otomatik olarak **Peer Aktarıcı (Forwarder)** olarak kullanır.
+
+
+## 4. Moderasyon (kick / ban / unban) manuel adımları
+
+1. A bilgisayarında oda kurun. Üst çubukta "Odada" rozeti, oda adı ve "Sahip" rozeti görünmeli.
+2. B biletle katılsın. İki tarafta soldaki katılımcı panelinde diğer kişi görünmeli; kendi adınızın yanında "(sen)" yazmalı.
+3. A, B'nin adına sağ tıklasın: "Odadan at" ve "Banla (süresiz)" görünmeli. B'de bu menü görünmemeli.
+4. A "Odadan at" seçsin. B giriş ekranına dönmeli. B aynı biletle tekrar katılabilmeli.
+5. A, B'yi "Banla (süresiz)" ile banlasın. B odadan düşmeli. B aynı biletle tekrar girmeyi denesin; girememeli.
+6. A "Banlılar" listesinden "Banı kaldır" seçsin. B aynı biletle tekrar katılabilmeli.
+7. Banlı kişi yeni kimlikle dönebiliyorsa A "Oda şifresini yenile" desin, yeni bileti kopyalasın. Eski biletle giriş başarısız olmalı.

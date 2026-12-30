@@ -88,3 +88,16 @@ Windows ve macOS, uygulama ilk kez ağ dinlemeye başladığında izin sorabilir
 --ÖNEMLİ-- Medya ve dosya içeriği oda üyeleri arasında QUIC ile gider. Üye, aldığı görüntüyü veya dosyayı kaydedebilir.
 
 --ÖNEMLİ-- Linux'ta eframe'in erişilebilirlik bağımlılıklarındaki `quick-xml` / `zbus` açıkları vardır. Hedef platformlar Windows ve macOS olduğu için bu derlemelere girmez; Linux dağıtımı yapılırsa yeniden bakılmalıdır.
+
+
+## Moderasyon tehdit modeli
+
+- Sahip olmayan biri kick/ban mesajı üretirse imza sahip anahtarıyla tutmaz ve karar yok sayılır.
+- Eski bir ban kaldırma veya ban mesajının tekrar oynatılması sürüm numarasıyla reddedilir.
+- Banlı kimlik, oda sırrını bilse bile el sıkışmada reddedilir ve açık bağlantısı kapatılır.
+
+--ÖNEMLİ-- Sahip anahtarı, uygulamanın o çalışmasındaki uç nokta anahtarıdır. Uygulama kapanıp açılırsa anahtar değişir; eski oda sahibi olarak moderasyon yapılamaz. Sahipliği kalıcı saklamıyoruz.
+
+--ÖNEMLİ-- Ban, uç nokta kimliğine bağlıdır. Banlı kişi uygulamayı yeniden başlatıp yeni kimlik alırsa, eski bilet ve eski sır hâlâ geçerliyse geri dönebilir. Sahip "Oda şifresini yenile" kullanmalı ve yeni bileti yalnızca güvenilen kişilere vermelidir. Yenileme sırasında çevrimdışı olan üye yeni sırrı alamaz; yeni biletle tekrar katılması gerekir.
+
+--ÖNEMLİ-- Kick kalıcı değildir. Atılan kişi aynı biletle yeniden girebilir. Kalıcı engel için ban gerekir.

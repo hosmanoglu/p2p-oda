@@ -9,6 +9,7 @@ use crate::auth::{
     AUTH_ALPN, AUTH_TIMEOUT, client_handshake, generate_room_secret, open_gossip,
     seal_gossip, server_handshake,
 };
+use crate::moderation::{ModAction, ModerationPayload, SignedModeration, is_fresh_version};
 use crate::discovery::{
     ConnectionKind, DiscoveryReport, LanBeacon, classify_socket_addr, discover_local_addresses,
     remove_upnp_map, renew_upnp_map, send_lan_beacon,
@@ -49,6 +50,8 @@ const MAX_MEDIA_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MEDIA_PACKETS_PER_SEC: u32 = 200;
 /// Sohbet mesajı karakter sınırı.
 const MAX_CHAT_CHARS: usize = 4000;
+/// Oda sırrı yenileme için doğrudan QUIC protokolü.
+const ROTATE_ALPN: &[u8] = b"/p2p-oda/rotate/1";
 
 /// Düğüm yapılandırması.
 #[derive(Debug, Clone)]
@@ -106,6 +109,12 @@ pub enum RoomEvent {
     },
     MediaReceived(MediaPacket),
     SystemNotice(String),
+    /// Sahip bizi odadan attı.
+    Kicked,
+    /// Sahip bizi banladı.
+    Banned,
+    /// Ban listesi değişti.
+    BanListChanged,
 }
 
 /// Oda erişim denetimi: oda sırrı ve sırrı kanıtlamış (yetkili) peer'lar.
@@ -113,6 +122,37 @@ pub enum RoomEvent {
 struct AccessControl {
     secret: Arc<RwLock<Option<[u8; 32]>>>,
     authorized: Arc<RwLock<HashSet<String>>>,
+    /// Sahibin imzalı kararıyla banlanan uç nokta kimlikleri.
+    banned: Arc<RwLock<HashSet<String>>>,
+    /// Kapatabilmek için kabul edilen bağlantılar (peer -> bağlantılar).
+    connections: Arc<StdMutex<HashMap<String, Vec<Connection>>>>,
+}
+
+impl AccessControl {
+    async fn is_banned(&self, peer: &EndpointId) -> bool {
+        self.banned.read().await.contains(&peer.to_string())
+    }
+
+    fn remember(&self, peer: &EndpointId, conn: &Connection) {
+        if let Ok(mut map) = self.connections.lock() {
+            let list = map.entry(peer.to_string()).or_default();
+            if list.len() < 16 {
+                list.push(conn.clone());
+            }
+        }
+    }
+
+    fn close_peer(&self, peer: &str, reason: &[u8]) {
+        let list = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(peer))
+            .unwrap_or_default();
+        for conn in list {
+            conn.close(1u32.into(), reason);
+        }
+    }
 }
 
 impl AccessControl {
@@ -131,6 +171,10 @@ struct AuthProtocolHandler {
 impl ProtocolHandler for AuthProtocolHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
+        if self.access.is_banned(&remote).await {
+            conn.close(1u32.into(), b"banned");
+            return Ok(());
+        }
         let Some(secret) = *self.access.secret.read().await else {
             conn.close(1u32.into(), b"no room");
             return Ok(());
@@ -172,14 +216,19 @@ struct GuardedGossip {
 impl ProtocolHandler for GuardedGossip {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
+        if self.access.is_banned(&remote).await {
+            conn.close(1u32.into(), b"banned");
+            return Ok(());
+        }
         let deadline = std::time::Instant::now() + AUTH_TIMEOUT;
         while !self.access.is_authorized(&remote).await {
-            if std::time::Instant::now() >= deadline {
+            if self.access.is_banned(&remote).await || std::time::Instant::now() >= deadline {
                 conn.close(1u32.into(), b"unauthorized");
                 return Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        self.access.remember(&remote, &conn);
         self.inner.accept(conn).await
     }
 }
@@ -202,10 +251,13 @@ struct FileProtocolHandler {
 impl ProtocolHandler for FileProtocolHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         // Yetkisiz peer (oda sırrını kanıtlamamış) dosya çekemez.
-        if !self.access.is_authorized(&conn.remote_id()).await {
+        if !self.access.is_authorized(&conn.remote_id()).await
+            || self.access.is_banned(&conn.remote_id()).await
+        {
             conn.close(1u32.into(), b"unauthorized");
             return Ok(());
         }
+        self.access.remember(&conn.remote_id(), &conn);
         let shared = self.shared_files.clone();
         let (mut send, mut recv) = conn
             .accept_bi()
@@ -283,11 +335,12 @@ struct MediaProtocolHandler {
 impl ProtocolHandler for MediaProtocolHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
-        // Yetkisiz peer medya gönderemez.
-        if !self.access.is_authorized(&remote).await {
+        // Yetkisiz veya banlı peer medya gönderemez.
+        if !self.access.is_authorized(&remote).await || self.access.is_banned(&remote).await {
             conn.close(1u32.into(), b"unauthorized");
             return Ok(());
         }
+        self.access.remember(&remote, &conn);
         let remote_str = remote.to_string();
         let mut window_start = std::time::Instant::now();
         let mut window_count = 0u32;
@@ -322,6 +375,90 @@ impl ProtocolHandler for MediaProtocolHandler {
     }
 }
 
+
+/// Düğüm oluşmadan önce router'a takılan, sonradan düğüme bağlanan yenileme işleyicisi.
+#[derive(Clone, Default)]
+struct RotateSlot {
+    node: Arc<StdMutex<std::sync::Weak<RoomNode>>>,
+}
+
+impl std::fmt::Debug for RotateSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RotateSlot")
+    }
+}
+
+impl ProtocolHandler for RotateSlot {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let weak = self.node.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        RotateProtocolHandler { node: weak }.accept(conn).await
+    }
+}
+
+
+/// Oda sırrı yenilemesini alan işleyici. Yalnızca sahibin imzası kabul edilir.
+#[derive(Clone)]
+struct RotateProtocolHandler {
+    node: std::sync::Weak<RoomNode>,
+}
+
+impl std::fmt::Debug for RotateProtocolHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RotateProtocolHandler")
+    }
+}
+
+impl ProtocolHandler for RotateProtocolHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Some(node) = self.node.upgrade() else {
+            return Ok(());
+        };
+        let remote = conn.remote_id().to_string();
+        let owner = node.owner_id.read().await.clone();
+        // Yalnızca oda sahibinden gelen yenileme kabul edilir.
+        if owner.as_deref() != Some(remote.as_str()) {
+            conn.close(1u32.into(), b"not owner");
+            return Ok(());
+        }
+        let Ok(mut recv) = conn.accept_uni().await else {
+            return Ok(());
+        };
+        let Ok(bytes) = recv.read_to_end(20 * 1024).await else {
+            return Ok(());
+        };
+        if bytes.len() < 36 {
+            return Ok(());
+        }
+        let mut new_secret = [0u8; 32];
+        new_secret.copy_from_slice(&bytes[..32]);
+        let len = u32::from_be_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]) as usize;
+        if len > 16 * 1024 || bytes.len() < 36 + len {
+            return Ok(());
+        }
+        let Ok(signed) = serde_json::from_slice::<SignedModeration>(&bytes[36..36 + len]) else {
+            return Ok(());
+        };
+        let Some(owner) = owner else { return Ok(()) };
+        let Ok(payload) = signed.verify(&owner) else {
+            conn.close(1u32.into(), b"bad signature");
+            return Ok(());
+        };
+        let last = *node.mod_version.read().await;
+        if !is_fresh_version(payload.version, last) {
+            return Ok(());
+        }
+        if node.banned.read().await.contains(&node.endpoint.id().to_string()) {
+            return Ok(());
+        }
+        *node.mod_version.write().await = payload.version;
+        *node.room_secret.write().await = Some(new_secret);
+        let _ = node.events_tx.send(RoomEvent::SystemNotice(
+            "Oda sahibi oda şifresini yeniledi.".into(),
+        ));
+        Ok(())
+    }
+}
+
 /// Çalışan P2P oda düğümü.
 pub struct RoomNode {
     pub config: NodeConfig,
@@ -342,6 +479,10 @@ pub struct RoomNode {
     /// UPnP ile eşlediğimiz kendi UDP portumuz (kapatırken kaldırılır).
     upnp_port: StdMutex<Option<u16>>,
     upnp_local: StdMutex<Option<SocketAddr>>,
+    owner_id: Arc<RwLock<Option<String>>>,
+    is_owner: Arc<RwLock<bool>>,
+    mod_version: Arc<RwLock<u64>>,
+    banned: Arc<RwLock<HashSet<String>>>,
 }
 
 impl Drop for RoomNode {
@@ -393,6 +534,7 @@ impl RoomNode {
         let (events_tx, _) = broadcast::channel(256);
         let shared_files = Arc::new(RwLock::new(HashMap::new()));
         let access = AccessControl::default();
+        let rotate_slot = RotateSlot::default();
 
         // Varsayılan 4 KiB yerine 64 KiB: şifreli sohbet/ilan sığar, sınırsız değildir.
         let gossip = Gossip::builder()
@@ -422,6 +564,7 @@ impl RoomNode {
             .accept(AUTH_ALPN, auth_handler)
             .accept(FILE_ALPN, file_handler)
             .accept(MEDIA_ALPN, media_handler)
+            .accept(ROTATE_ALPN, rotate_slot.clone())
             .spawn();
 
         // UPnP eşlemesi yapıldıysa portu hatırla ve kira süresini yenile.
@@ -453,7 +596,14 @@ impl RoomNode {
             room_secret: access.secret.clone(),
             upnp_port: StdMutex::new(upnp_port),
             upnp_local: StdMutex::new(upnp_local),
+            owner_id: Arc::new(RwLock::new(None)),
+            is_owner: Arc::new(RwLock::new(false)),
+            mod_version: Arc::new(RwLock::new(0)),
+            banned: access.banned.clone(),
         });
+        if let Ok(mut slot) = rotate_slot.node.lock() {
+            *slot = Arc::downgrade(&node_arc);
+        }
         if upnp_port.is_some() {
             let weak = Arc::downgrade(&node_arc);
             tokio::spawn(async move {
@@ -513,7 +663,12 @@ impl RoomNode {
 
         self.start_gossip_loop(topic_id, vec![]).await?;
 
-        let ticket = RoomTicket::new(room_name, topic_id, self.local_peer_info(), secret);
+        let owner = self.endpoint.id().to_string();
+        *self.owner_id.write().await = Some(owner.clone());
+        *self.is_owner.write().await = true;
+        *self.mod_version.write().await = 0;
+        self.banned.write().await.clear();
+        let ticket = RoomTicket::new(room_name, topic_id, self.local_peer_info(), secret, owner);
         if self.config.enable_lan_discovery {
             self.broadcast_lan_beacon(topic_id).await;
         }
@@ -527,6 +682,10 @@ impl RoomNode {
             bail!("Bilette oda sırrı yok");
         }
         *self.room_secret.write().await = Some(ticket.room_secret);
+        *self.owner_id.write().await = Some(ticket.owner_id.clone());
+        *self.is_owner.write().await = ticket.owner_id == self.endpoint.id().to_string();
+        *self.mod_version.write().await = 0;
+        self.banned.write().await.clear();
         let topic_id = ticket.topic_id();
         *self.topic_id.write().await = Some(topic_id);
         *self.room_name.write().await = ticket.room_name.clone();
@@ -643,8 +802,11 @@ impl RoomNode {
                             peer_id: pid,
                             kind,
                         });
-                        // Yeni komşu gelince kendi varlığımızı duyur
+                        // Yeni komşu gelince kendi varlığımızı ve güncel ban listesini duyur
                         let _ = node.announce_self(false, false, false).await;
+                        if *node.is_owner.read().await {
+                            let _ = node.broadcast_ban_list().await;
+                        }
                     }
                     Ok(GossipEvent::NeighborDown(peer_id)) => {
                         let _ = node.events_tx.send(RoomEvent::PeerDisconnected {
@@ -752,6 +914,9 @@ impl RoomNode {
                     .write()
                     .await
                     .set_subscription(&publisher_id, &subscriber_id, layer);
+            }
+            GossipMessage::Moderation(signed) => {
+                self.apply_signed_moderation(&signed).await;
             }
             GossipMessage::PeerRelay {
                 target_peer_id,
@@ -983,6 +1148,263 @@ impl RoomNode {
         }
     }
 
+
+    pub async fn is_owner(&self) -> bool {
+        *self.is_owner.read().await
+    }
+
+    pub async fn owner_id(&self) -> Option<String> {
+        self.owner_id.read().await.clone()
+    }
+
+    pub async fn room_name(&self) -> String {
+        self.room_name.read().await.clone()
+    }
+
+    pub async fn banned_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.banned.read().await.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub async fn in_room(&self) -> bool {
+        self.topic_id.read().await.is_some()
+    }
+
+    /// Güncel oda biletini üretir.
+    pub async fn current_ticket(&self) -> Result<RoomTicket> {
+        let Some(topic) = *self.topic_id.read().await else {
+            bail!("Henüz bir odaya bağlı değilsiniz");
+        };
+        let Some(secret) = *self.room_secret.read().await else {
+            bail!("Oda sırrı yok");
+        };
+        let owner = self.owner_id.read().await.clone().unwrap_or_default();
+        let name = self.room_name.read().await.clone();
+        Ok(RoomTicket::new(name, topic, self.local_peer_info(), secret, owner))
+    }
+
+    /// Odadan çıkar. Ağ düğümü açık kalır.
+    pub async fn leave_room(&self) {
+        *self.gossip_sender.lock().await = None;
+        *self.topic_id.write().await = None;
+        *self.room_secret.write().await = None;
+        *self.owner_id.write().await = None;
+        *self.is_owner.write().await = false;
+        self.banned.write().await.clear();
+        self.access.authorized.write().await.clear();
+        let ids: Vec<String> = self
+            .access
+            .connections
+            .lock()
+            .ok()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            self.access.close_peer(&id, b"left");
+        }
+        self.room_name.write().await.clear();
+    }
+
+    async fn next_mod_version(&self) -> u64 {
+        let mut v = self.mod_version.write().await;
+        *v += 1;
+        *v
+    }
+
+    async fn sign_action(&self, action: ModAction) -> Result<SignedModeration> {
+        if !*self.is_owner.read().await {
+            bail!("Bu işlem yalnızca oda sahibi tarafından yapılabilir");
+        }
+        let owner = self.owner_id.read().await.clone().unwrap_or_default();
+        let version = *self.mod_version.read().await + 1;
+        let payload = ModerationPayload {
+            owner_id: owner,
+            version,
+            ts_ms: now_ms(),
+            action,
+        };
+        SignedModeration::sign(self.endpoint.secret_key(), &payload)
+    }
+
+    /// Sahip: hedefi odadan atar. Hedef biletle tekrar girebilir.
+    pub async fn kick_peer(&self, target: &str) -> Result<()> {
+        self.owner_moderate(ModAction::Kick {
+            target: target.to_string(),
+        })
+        .await
+    }
+
+    /// Sahip: hedefi süresiz banlar.
+    pub async fn ban_peer(&self, target: &str) -> Result<()> {
+        self.owner_moderate(ModAction::Ban {
+            target: target.to_string(),
+        })
+        .await
+    }
+
+    /// Sahip: banı kaldırır.
+    pub async fn unban_peer(&self, target: &str) -> Result<()> {
+        self.owner_moderate(ModAction::Unban {
+            target: target.to_string(),
+        })
+        .await
+    }
+
+    async fn owner_moderate(&self, action: ModAction) -> Result<()> {
+        let signed = self.sign_action(action).await?;
+        self.apply_signed_moderation(&signed).await;
+        self.broadcast_gossip(&GossipMessage::Moderation(signed)).await
+    }
+
+    async fn broadcast_ban_list(&self) -> Result<()> {
+        if !*self.is_owner.read().await {
+            return Ok(());
+        }
+        let banned = self.banned_ids().await;
+        let version = (*self.mod_version.read().await).max(1);
+        let owner = self.owner_id.read().await.clone().unwrap_or_default();
+        let payload = ModerationPayload {
+            owner_id: owner,
+            version,
+            ts_ms: now_ms(),
+            action: ModAction::BanList { banned },
+        };
+        let signed = SignedModeration::sign(self.endpoint.secret_key(), &payload)?;
+        self.broadcast_gossip(&GossipMessage::Moderation(signed)).await
+    }
+
+    async fn apply_signed_moderation(&self, signed: &SignedModeration) {
+        let Some(owner) = self.owner_id.read().await.clone() else {
+            return;
+        };
+        let Ok(payload) = signed.verify(&owner) else {
+            return;
+        };
+        let last = *self.mod_version.read().await;
+        let is_list = matches!(payload.action, ModAction::BanList { .. });
+        if is_list {
+            if payload.version < last || payload.version == 0 {
+                return;
+            }
+        } else if !is_fresh_version(payload.version, last) {
+            return;
+        }
+        if payload.version > last {
+            *self.mod_version.write().await = payload.version;
+        }
+        let me = self.endpoint.id().to_string();
+        match payload.action {
+            ModAction::Kick { target } => {
+                if target == owner {
+                    return;
+                }
+                self.access.authorized.write().await.remove(&target);
+                self.access.close_peer(&target, b"kicked");
+                if target == me {
+                    self.leave_room().await;
+                    let _ = self.events_tx.send(RoomEvent::Kicked);
+                } else {
+                    let _ = self
+                        .events_tx
+                        .send(RoomEvent::PeerDisconnected { peer_id: target });
+                }
+            }
+            ModAction::Ban { target } => {
+                if target == owner {
+                    return;
+                }
+                self.banned.write().await.insert(target.clone());
+                self.access.authorized.write().await.remove(&target);
+                self.access.close_peer(&target, b"banned");
+                if target == me {
+                    self.leave_room().await;
+                    let _ = self.events_tx.send(RoomEvent::Banned);
+                } else {
+                    let _ = self.events_tx.send(RoomEvent::BanListChanged);
+                    let _ = self
+                        .events_tx
+                        .send(RoomEvent::PeerDisconnected { peer_id: target });
+                }
+            }
+            ModAction::Unban { target } => {
+                self.banned.write().await.remove(&target);
+                let _ = self.events_tx.send(RoomEvent::BanListChanged);
+            }
+            ModAction::BanList { banned } => {
+                let mut set = self.banned.write().await;
+                set.clear();
+                for id in banned {
+                    if id != owner {
+                        set.insert(id);
+                    }
+                }
+                let me_banned = set.contains(&me);
+                drop(set);
+                let _ = self.events_tx.send(RoomEvent::BanListChanged);
+                if me_banned {
+                    self.leave_room().await;
+                    let _ = self.events_tx.send(RoomEvent::Banned);
+                }
+            }
+        }
+    }
+
+    /// Sahip: oda sırrını yeniler ve banlı olmayan yetkili üyelere doğrudan iletir.
+    pub async fn rotate_room_secret(self: &Arc<Self>) -> Result<RoomTicket> {
+        if !*self.is_owner.read().await {
+            bail!("Oda şifresini yalnızca sahip yenileyebilir");
+        }
+        let new_secret = generate_room_secret();
+        let version = self.next_mod_version().await;
+        *self.room_secret.write().await = Some(new_secret);
+
+        let peers: Vec<String> = self.access.authorized.read().await.iter().cloned().collect();
+        let banned = self.banned.read().await.clone();
+        let owner = self.owner_id.read().await.clone().unwrap_or_default();
+        let payload = ModerationPayload {
+            owner_id: owner,
+            version,
+            ts_ms: now_ms(),
+            action: ModAction::BanList { banned: Vec::new() },
+        };
+        let signed = SignedModeration::sign(self.endpoint.secret_key(), &payload)?;
+        let signed_bytes = serde_json::to_vec(&signed)?;
+        let mut body = Vec::new();
+        body.extend_from_slice(&new_secret);
+        body.extend_from_slice(&(signed_bytes.len() as u32).to_be_bytes());
+        body.extend_from_slice(&signed_bytes);
+
+        for pid in peers {
+            if banned.contains(&pid) || pid == self.endpoint.id().to_string() {
+                continue;
+            }
+            let Ok(eid) = EndpointId::from_str(&pid) else {
+                continue;
+            };
+            let body = body.clone();
+            let endpoint = self.endpoint.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(conn)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    endpoint.connect(eid, ROTATE_ALPN),
+                )
+                .await
+                {
+                    if let Ok(mut send) = conn.open_uni().await {
+                        let _ = send.write_all(&body).await;
+                        let _ = send.finish();
+                        let _ = send.stopped().await;
+                    }
+                }
+            });
+        }
+        let _ = self.events_tx.send(RoomEvent::SystemNotice(
+            "Oda şifresi yenilendi. Eski bilet geçersiz; yeni bileti paylaşın.".into(),
+        ));
+        self.current_ticket().await
+    }
+
     /// Düğümü temiz bir şekilde kapatır.
     pub async fn shutdown(&self) -> Result<()> {
         self.release_upnp().await;
@@ -1002,6 +1424,9 @@ impl RoomNode {
     pub async fn ensure_authorized(&self, peer: EndpointId) -> Result<()> {
         if self.access.is_authorized(&peer).await {
             return Ok(());
+        }
+        if self.access.is_banned(&self.endpoint.id()).await {
+            bail!("Bu odadan banlandınız");
         }
         let Some(secret) = *self.room_secret.read().await else {
             bail!("Henüz bir odaya bağlı değilsiniz");
@@ -1244,5 +1669,109 @@ mod tests {
         let _ = tokio::fs::remove_file(&alt).await;
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
+    }
+
+    fn test_cfg(name: &str) -> NodeConfig {
+        NodeConfig {
+            display_name: name.into(),
+            enable_upnp: false,
+            enable_stun: false,
+            enable_lan_discovery: false,
+        }
+    }
+
+    async fn wait_peer(rx: &mut broadcast::Receiver<RoomEvent>) {
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(RoomEvent::PeerConnected { .. }) = rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn moderation_ban_rejects_reconnect_and_unban_restores() {
+        let owner = RoomNode::start(test_cfg("Sahip")).await.unwrap();
+        let guest = RoomNode::start(test_cfg("Misafir")).await.unwrap();
+        let mut ev_owner = owner.subscribe_events();
+        let mut ev_guest = guest.subscribe_events();
+
+        let ticket = owner.create_room("Moderasyon".into()).await.unwrap();
+        assert!(owner.is_owner().await);
+        assert_eq!(ticket.owner_id, owner.endpoint_id().to_string());
+        let answer = guest.join_room(&ticket).await.unwrap();
+        let _ = owner.apply_answer_ticket(&answer).await;
+        wait_peer(&mut ev_owner).await;
+        assert!(!guest.is_owner().await);
+
+        // Sahip olmayan kick deneyemez.
+        assert!(guest.kick_peer(&owner.endpoint_id().to_string()).await.is_err());
+
+        let guest_id = guest.endpoint_id().to_string();
+        owner.ban_peer(&guest_id).await.unwrap();
+
+        let banned = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Ok(RoomEvent::Banned) = ev_guest.recv().await {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(banned, "ban hedefe ulaşmadı");
+        assert!(owner.banned_ids().await.contains(&guest_id));
+
+        // Banlı peer yeniden el sıkışamaz.
+        guest.memory_lookup.add_endpoint_info(owner.endpoint.addr());
+        // Ban leave_room sırrı sildiği için tekrar katılmayı dener.
+        let rejoin = guest.join_room(&ticket).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let auth = guest.ensure_authorized(owner.endpoint_id()).await;
+        assert!(auth.is_err(), "banlı peer yeniden yetkilendi");
+        let _ = rejoin;
+
+        owner.unban_peer(&guest_id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!owner.banned_ids().await.contains(&guest_id));
+
+        owner.shutdown().await.unwrap();
+        guest.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secret_rotation_changes_ticket_secret() {
+        let owner = RoomNode::start(test_cfg("Sahip")).await.unwrap();
+        let ticket = owner.create_room("Sır".into()).await.unwrap();
+        let rotated = owner.rotate_room_secret().await.unwrap();
+        assert_ne!(ticket.room_secret, rotated.room_secret);
+        assert_eq!(rotated.owner_id, ticket.owner_id);
+        owner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forged_moderation_from_non_owner_is_ignored() {
+        let owner = RoomNode::start(test_cfg("Sahip")).await.unwrap();
+        let guest = RoomNode::start(test_cfg("Misafir")).await.unwrap();
+        let ticket = owner.create_room("Sahte".into()).await.unwrap();
+        let _ = guest.join_room(&ticket).await.unwrap();
+
+        let fake = iroh::SecretKey::generate();
+        let payload = ModerationPayload {
+            owner_id: ticket.owner_id.clone(),
+            version: 9,
+            ts_ms: 1,
+            action: ModAction::Ban {
+                target: guest.endpoint_id().to_string(),
+            },
+        };
+        let forged = SignedModeration::sign(&fake, &payload).unwrap();
+        owner.apply_signed_moderation(&forged).await;
+        assert!(owner.banned_ids().await.is_empty());
+
+        owner.shutdown().await.unwrap();
+        guest.shutdown().await.unwrap();
     }
 }

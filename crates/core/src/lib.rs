@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod discovery;
+pub mod moderation;
 pub mod node;
 pub mod protocol;
 pub mod router;

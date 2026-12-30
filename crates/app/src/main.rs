@@ -30,6 +30,14 @@ struct PeerUiInfo {
 struct ChatEntry {
     sender: String,
     text: String,
+    mine: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomPhase {
+    Outside,
+    Connecting,
+    Inside,
 }
 
 struct P2pOdaApp {
@@ -81,6 +89,14 @@ struct P2pOdaApp {
 
     // Ekranda gösterilen dokular (yerel + uzak peer'lar)
     textures: HashMap<String, egui::TextureHandle>,
+
+    // Oda görünümü
+    phase: RoomPhase,
+    active_room: String,
+    is_owner: bool,
+    owner_id: String,
+    banned: Vec<String>,
+    show_bans: bool,
 }
 
 impl P2pOdaApp {
@@ -124,6 +140,12 @@ impl P2pOdaApp {
             video_encoder: AdaptiveH264Codec::new().ok(),
             peer_decoders: HashMap::new(),
             textures: HashMap::new(),
+            phase: RoomPhase::Outside,
+            active_room: String::new(),
+            is_owner: false,
+            owner_id: String::new(),
+            banned: Vec::new(),
+            show_bans: false,
         }
     }
 
@@ -165,6 +187,11 @@ impl P2pOdaApp {
             Ok(ticket) => match ticket.encode() {
                 Ok(enc) => {
                     self.my_offer_ticket = enc;
+                    self.phase = RoomPhase::Inside;
+                    self.active_room = room.clone();
+                    self.is_owner = true;
+                    self.owner_id = node.endpoint_id().to_string();
+                    self.peers.clear();
                     self.status_line = format!("'{room}' odası kuruldu. Bileti kopyalayıp karşıya gönderin.");
                 }
                 Err(e) => self.status_line = format!("Bilet kodlama hatası: {e}"),
@@ -192,6 +219,11 @@ impl P2pOdaApp {
         match self.rt.block_on(node.join_room(&ticket)) {
             Ok(answer) => {
                 self.room_name = ticket.room_name.clone();
+                self.active_room = ticket.room_name.clone();
+                self.phase = RoomPhase::Connecting;
+                self.is_owner = false;
+                self.owner_id = ticket.owner_id.clone();
+                self.peers.clear();
                 if let Ok(enc) = answer.encode() {
                     self.my_answer_ticket = enc;
                 }
@@ -229,8 +261,9 @@ impl P2pOdaApp {
         }
         if let Some(node) = self.node.clone() {
             self.chat_log.push(ChatEntry {
-                sender: format!("{} (Ben)", self.display_name),
+                sender: format!("{} (sen)", self.display_name),
                 text: text.clone(),
+                mine: true,
             });
             self.chat_input.clear();
             self.rt.spawn(async move {
@@ -417,6 +450,7 @@ impl P2pOdaApp {
                     self.chat_log.push(ChatEntry {
                         sender: sender_name,
                         text,
+                        mine: false,
                     });
                 }
                 RoomEvent::FileOffered(offer) => {
@@ -470,6 +504,21 @@ impl P2pOdaApp {
                 },
                 RoomEvent::SystemNotice(msg) => {
                     self.status_line = msg;
+                }
+                RoomEvent::Kicked => {
+                    self.phase = RoomPhase::Outside;
+                    self.peers.clear();
+                    self.status_line = "Oda sahibi sizi odadan attı. Yeni biletle tekrar katılabilirsiniz.".into();
+                }
+                RoomEvent::Banned => {
+                    self.phase = RoomPhase::Outside;
+                    self.peers.clear();
+                    self.status_line = "Oda sahibi sizi banladı.".into();
+                }
+                RoomEvent::BanListChanged => {
+                    if let Some(node) = self.node.clone() {
+                        self.banned = self.rt.block_on(node.banned_ids());
+                    }
                 }
             }
         }
@@ -557,111 +606,355 @@ impl eframe::App for P2pOdaApp {
         };
         ctx.request_repaint_after(refresh);
 
-        // ÜST PANEL: Bağlantı ve Biletler
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("p2p-oda");
-                ui.separator();
-                ui.label("Ad:");
-                ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(100.0));
-                ui.label("Oda:");
-                ui.add(egui::TextEdit::singleline(&mut self.room_name).desired_width(110.0));
-                ui.checkbox(&mut self.enable_stun, "STUN (Dış IP)");
-                ui.checkbox(&mut self.enable_upnp, "UPnP");
 
-                if ui.button("Oda Oluştur").clicked() {
-                    self.create_room();
-                }
+        // Koyu tema ve okunur yazı boyutu
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        ctx.set_style(style);
+        ctx.set_visuals(egui::Visuals::dark());
+
+        if self.phase == RoomPhase::Connecting && !self.peers.is_empty() {
+            self.phase = RoomPhase::Inside;
+        }
+        if let Some(node) = self.node.clone() {
+            if self.phase != RoomPhase::Outside && !self.rt.block_on(node.in_room()) {
+                self.phase = RoomPhase::Outside;
+                self.peers.clear();
+            }
+            if self.phase != RoomPhase::Outside {
+                self.is_owner = self.rt.block_on(node.is_owner());
+                self.banned = self.rt.block_on(node.banned_ids());
+            }
+        }
+
+        self.draw_status_bar(ctx);
+        self.draw_media_bar(ctx);
+        self.draw_participants(ctx);
+        self.draw_chat(ctx);
+        self.draw_center(ctx);
+    }
+}
+
+impl P2pOdaApp {
+    fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.25))
+            .stroke(egui::Stroke::new(1.0, color))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(text).color(color).strong());
             });
+    }
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Oda Bileti:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.join_ticket_input)
-                        .hint_text("p2poda1:... yapıştırın")
-                        .desired_width(260.0),
-                );
-                if ui.button("Biletle Katıl").clicked() {
-                    self.join_room();
-                }
+    fn leave_room_ui(&mut self) {
+        if let Some(node) = self.node.clone() {
+            self.rt.block_on(node.leave_room());
+        }
+        self.phase = RoomPhase::Outside;
+        self.peers.clear();
+        self.banned.clear();
+        self.my_offer_ticket.clear();
+        self.my_answer_ticket.clear();
+        self.chat_log.clear();
+        self.file_offers.clear();
+        self.is_owner = false;
+        self.status_line = "Odadan çıktınız.".into();
+    }
 
-                if !self.my_offer_ticket.is_empty() && ui.button("Oda Biletini Kopyala").clicked() {
-                    ctx.copy_text(self.my_offer_ticket.clone());
-                    self.status_line = "Oda bileti (Offer) panoya kopyalandı!".into();
-                }
-                if !self.my_answer_ticket.is_empty()
-                    && ui.button("Yanıt Biletini Kopyala").clicked()
-                {
-                    ctx.copy_text(self.my_answer_ticket.clone());
-                    self.status_line = "Yanıt bileti (Answer) panoya kopyalandı!".into();
-                }
-            });
-
-            if self.node.is_some() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Hole Punch (Yanıt Bileti):");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.answer_ticket_input)
-                            .hint_text("p2poda-ans1:... (firewall/CGNAT varsa)")
-                            .desired_width(260.0),
-                    );
-                    if ui.button("Yanıt Ekle & Bağlan").clicked() {
-                        self.apply_answer();
+    fn draw_status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("status_bar")
+            .exact_height(52.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.heading("p2p-oda");
+                    ui.separator();
+                    match self.phase {
+                        RoomPhase::Outside => {
+                            Self::badge(ui, "Odada değil", egui::Color32::from_rgb(160, 160, 170));
+                        }
+                        RoomPhase::Connecting => {
+                            Self::badge(ui, "Bağlanıyor", egui::Color32::from_rgb(240, 180, 60));
+                            ui.label(egui::RichText::new(&self.active_room).strong().size(18.0));
+                        }
+                        RoomPhase::Inside => {
+                            Self::badge(ui, "Odada", egui::Color32::from_rgb(70, 200, 120));
+                            ui.label(egui::RichText::new(&self.active_room).strong().size(18.0));
+                            if self.is_owner {
+                                Self::badge(ui, "Sahip", egui::Color32::from_rgb(240, 200, 80));
+                            }
+                        }
+                    }
+                    if self.phase != RoomPhase::Outside {
+                        let kind = self
+                            .peers
+                            .values()
+                            .next()
+                            .map(|p| p.kind.label().to_string())
+                            .unwrap_or_else(|| "Bekleniyor".into());
+                        Self::badge(ui, &kind, egui::Color32::from_rgb(90, 170, 240));
+                        ui.label(format!("{} kişi", self.peers.len() + 1));
+                        if !self.my_offer_ticket.is_empty() && ui.button("Bileti kopyala").clicked() {
+                            ctx.copy_text(self.my_offer_ticket.clone());
+                            self.status_line = "Oda bileti panoya kopyalandı.".into();
+                        }
+                        if !self.my_answer_ticket.is_empty()
+                            && ui.button("Yanıt biletini kopyala").clicked()
+                        {
+                            ctx.copy_text(self.my_answer_ticket.clone());
+                            self.status_line = "Yanıt bileti panoya kopyalandı.".into();
+                        }
+                        if ui.button("Odadan çık").clicked() {
+                            self.leave_room_ui();
+                        }
                     }
                 });
-            }
+            });
+    }
 
-            ui.label(egui::RichText::new(&self.status_line).small().italics());
+    fn draw_media_bar(&mut self, ctx: &egui::Context) {
+        if self.phase == RoomPhase::Outside {
+            return;
+        }
+        egui::TopBottomPanel::bottom("media_controls").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut denoise = self.denoise_enabled.load(Ordering::Relaxed);
+                if ui
+                    .checkbox(&mut denoise, "Gürültü Engelleme (RNNoise)")
+                    .changed()
+                {
+                    self.denoise_enabled.store(denoise, Ordering::Relaxed);
+                }
+                let mic_lbl = if self.audio_in.is_some() { "Mikrofonu Kapat" } else { "Mikrofonu Aç" };
+                if ui.button(mic_lbl).clicked() {
+                    self.toggle_audio();
+                }
+                let cam_lbl = if self.camera.is_some() { "Kamerayı Kapat" } else { "Kamerayı Aç" };
+                if ui.button(cam_lbl).clicked() {
+                    self.toggle_camera();
+                }
+                let scr_lbl = if self.screen.is_some() { "Ekranı Durdur" } else { "Ekran Paylaş" };
+                if ui.button(scr_lbl).clicked() {
+                    self.toggle_screen();
+                }
+                if ui.selectable_label(self.test_pattern_on, "Test Deseni").clicked() {
+                    self.test_pattern_on = !self.test_pattern_on;
+                    if !self.test_pattern_on {
+                        self.textures.remove("local_cam");
+                    }
+                    self.announce_media_state();
+                }
+                ui.separator();
+                let vad_text = if self.mic_speaking { "Konuşuyor" } else { "Sessiz" };
+                ui.add(
+                    egui::ProgressBar::new((self.mic_rms * 5.0).clamp(0.0, 1.0))
+                        .desired_width(130.0)
+                        .text(vad_text),
+                );
+                ui.separator();
+                ui.label(egui::RichText::new(&self.status_line).small().italics());
+            });
         });
+    }
 
-        // SOL PANEL: Katılımcılar ve Adresler
+    fn draw_participants(&mut self, ctx: &egui::Context) {
+        if self.phase == RoomPhase::Outside {
+            return;
+        }
+        let mut action: Option<(String, u8)> = None;
         egui::SidePanel::left("peers_panel")
-            .min_width(210.0)
+            .min_width(230.0)
             .show(ctx, |ui| {
+                ui.add_space(6.0);
                 ui.heading(format!("Katılımcılar ({}/50)", self.peers.len() + 1));
-                ui.label(format!("• {} (Ben)", self.display_name));
-                for (pid, p) in &self.peers {
-                    ui.group(|ui| {
-                        ui.strong(&p.name);
+                ui.separator();
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let me_owner = self.is_owner;
+                        ui.strong(format!("{} (sen)", self.display_name));
+                        if me_owner {
+                            ui.label(egui::RichText::new("Sahip").color(egui::Color32::from_rgb(240, 200, 80)).small());
+                        }
+                    });
+                    ui.small(if self.mic_speaking { "Konuşuyor" } else { "Sessiz" });
+                    ui.small(format!(
+                        "Mik: {}   Kam: {}   Ekran: {}",
+                        if self.audio_in.is_some() { "açık" } else { "kapalı" },
+                        if self.camera.is_some() { "açık" } else { "kapalı" },
+                        if self.screen.is_some() { "açık" } else { "kapalı" },
+                    ));
+                });
+                let owner_id = self.owner_id.clone();
+                let can_moderate = self.is_owner;
+                let mut rows: Vec<(String, String, String, bool, bool, bool, bool)> = self
+                    .peers
+                    .iter()
+                    .map(|(id, p)| {
+                        (
+                            id.clone(),
+                            p.name.clone(),
+                            p.kind.label().to_string(),
+                            p.audio_on,
+                            p.camera_on,
+                            p.screen_on,
+                            id == &owner_id,
+                        )
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.1.cmp(&b.1));
+                for (pid, name, kind, audio, camera, screen, is_owner_peer) in rows {
+                    let resp = egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(&name);
+                            if is_owner_peer {
+                                ui.label(
+                                    egui::RichText::new("Sahip")
+                                        .color(egui::Color32::from_rgb(240, 200, 80))
+                                        .small(),
+                                );
+                            }
+                        });
                         ui.label(
-                            egui::RichText::new(p.kind.label())
+                            egui::RichText::new(kind)
                                 .small()
-                                .color(egui::Color32::LIGHT_GREEN),
+                                .color(egui::Color32::from_rgb(120, 200, 150)),
                         );
                         ui.small(format!(
-                            "Ses:{}  Kam:{}  Ekr:{}",
-                            if p.audio_on { "Açık" } else { "-" },
-                            if p.camera_on { "Açık" } else { "-" },
-                            if p.screen_on { "Açık" } else { "-" }
+                            "Mik: {}   Kam: {}   Ekran: {}",
+                            if audio { "açık" } else { "kapalı" },
+                            if camera { "açık" } else { "kapalı" },
+                            if screen { "açık" } else { "kapalı" },
                         ));
-                        let _ = pid;
                     });
+                    if can_moderate && !is_owner_peer {
+                        resp.response.context_menu(|ui| {
+                            if ui.button("Odadan at").clicked() {
+                                action = Some((pid.clone(), 1));
+                                ui.close_menu();
+                            }
+                            if ui.button("Banla (süresiz)").clicked() {
+                                action = Some((pid.clone(), 2));
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
+
+                if can_moderate {
+                    ui.separator();
+                    if ui.button("Banlılar").clicked() {
+                        self.show_bans = !self.show_bans;
+                    }
+                    if self.show_bans {
+                        if self.banned.is_empty() {
+                            ui.small("Banlı kullanıcı yok.");
+                        }
+                        let bans = self.banned.clone();
+                        for id in bans {
+                            ui.horizontal(|ui| {
+                                ui.small(format!("{}…", &id[..id.len().min(10)]));
+                                if ui.small_button("Banı kaldır").clicked() {
+                                    action = Some((id.clone(), 3));
+                                }
+                            });
+                        }
+                    }
+                    if ui.button("Oda şifresini yenile").clicked() {
+                        action = Some((String::new(), 4));
+                    }
                 }
 
                 ui.separator();
-                ui.small(format!(
-                    "50-Kişi Limiti: Video max {MAX_ACTIVE_VIDEO}, Ekran max {MAX_ACTIVE_SCREEN}"
-                ));
-                if !self.discovered_summary.is_empty() {
-                    ui.separator();
-                    ui.strong("Kendi Adreslerim:");
+                ui.collapsing("Bağlantı ayrıntıları", |ui| {
+                    ui.label("Yanıt bileti (hole punch):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.answer_ticket_input)
+                            .hint_text("p2poda-ans1:...")
+                            .desired_width(190.0),
+                    );
+                    if ui.button("Yanıtı ekle").clicked() {
+                        self.apply_answer();
+                    }
                     for line in &self.discovered_summary {
                         ui.small(line);
                     }
-                }
+                    ui.small(format!(
+                        "Video en fazla {MAX_ACTIVE_VIDEO}, ekran en fazla {MAX_ACTIVE_SCREEN}"
+                    ));
+                });
             });
 
-        // SAĞ PANEL: Yazışma ve Dosya Aktarımı
+        if let Some((target, kind)) = action {
+            if let Some(node) = self.node.clone() {
+                let result = match kind {
+                    1 => self.rt.block_on(node.kick_peer(&target)),
+                    2 => self.rt.block_on(node.ban_peer(&target)),
+                    3 => self.rt.block_on(node.unban_peer(&target)),
+                    _ => match self.rt.block_on(node.rotate_room_secret()) {
+                        Ok(ticket) => match ticket.encode() {
+                            Ok(enc) => {
+                                self.my_offer_ticket = enc;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    },
+                };
+                self.status_line = match result {
+                    Ok(()) => match kind {
+                        1 => "Kullanıcı odadan atıldı.".into(),
+                        2 => "Kullanıcı banlandı.".into(),
+                        3 => "Ban kaldırıldı.".into(),
+                        _ => "Oda şifresi yenilendi. Yeni bileti kopyalayıp paylaşın.".into(),
+                    },
+                    Err(e) => format!("İşlem başarısız: {e}"),
+                };
+                self.banned = self.rt.block_on(node.banned_ids());
+            }
+        }
+    }
+
+    fn draw_chat(&mut self, ctx: &egui::Context) {
+        if self.phase == RoomPhase::Outside {
+            return;
+        }
         egui::SidePanel::right("chat_panel")
-            .min_width(270.0)
+            .min_width(280.0)
             .show(ctx, |ui| {
+                ui.add_space(6.0);
                 ui.heading("Yazışma");
                 egui::ScrollArea::vertical()
-                    .max_height(260.0)
+                    .max_height(280.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         for entry in &self.chat_log {
-                            ui.label(format!("{}: {}", entry.sender, entry.text));
+                            let fill = if entry.mine {
+                                egui::Color32::from_rgb(36, 78, 120)
+                            } else {
+                                egui::Color32::from_rgb(48, 52, 62)
+                            };
+                            ui.with_layout(
+                                if entry.mine {
+                                    egui::Layout::right_to_left(egui::Align::TOP)
+                                } else {
+                                    egui::Layout::left_to_right(egui::Align::TOP)
+                                },
+                                |ui| {
+                                    egui::Frame::new()
+                                        .fill(fill)
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.small(egui::RichText::new(&entry.sender).strong());
+                                                ui.label(&entry.text);
+                                            });
+                                        });
+                                },
+                            );
+                            ui.add_space(4.0);
                         }
                     });
                 ui.horizontal(|ui| {
@@ -678,22 +971,19 @@ impl eframe::App for P2pOdaApp {
                 });
 
                 ui.separator();
-                ui.heading("Dosya Aktarımı (BLAKE3)");
+                ui.heading("Dosyalar");
                 if ui.button("Dosya Paylaş...").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                         if let Some(node) = self.node.clone() {
                             match self.rt.block_on(node.share_file(&path)) {
                                 Ok(o) => {
-                                    self.status_line = format!("Paylaşıldı: {} ({} byte)", o.name, o.size);
+                                    self.status_line = format!("Paylaşıldı: {} ({} bayt)", o.name, o.size);
                                 }
                                 Err(e) => self.status_line = format!("Paylaşım hatası: {e}"),
                             }
-                        } else {
-                            self.status_line = "Önce bir odaya katılın.".into();
                         }
                     }
                 }
-
                 let offers_snapshot = self.file_offers.clone();
                 for offer in offers_snapshot {
                     ui.horizontal(|ui| {
@@ -715,89 +1005,97 @@ impl eframe::App for P2pOdaApp {
                     });
                 }
             });
+    }
 
-        // ALT PANEL: Medya Kontrolleri
-        egui::TopBottomPanel::bottom("media_controls").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let mut denoise = self.denoise_enabled.load(Ordering::Relaxed);
-                if ui.checkbox(&mut denoise, "Gürültü Engelleme (RNNoise)").changed() {
-                    self.denoise_enabled.store(denoise, Ordering::Relaxed);
-                }
-                let mic_lbl = if self.audio_in.is_some() {
-                    "Mikrofonu Kapat"
-                } else {
-                    "Mikrofonu Aç"
-                };
-                if ui.button(mic_lbl).clicked() {
-                    self.toggle_audio();
-                }
-
-                let cam_lbl = if self.camera.is_some() {
-                    "Kamerayı Kapat"
-                } else {
-                    "Kamerayı Aç"
-                };
-                if ui.button(cam_lbl).clicked() {
-                    self.toggle_camera();
-                }
-
-                let scr_lbl = if self.screen.is_some() {
-                    "Ekranı Durdur"
-                } else {
-                    "Ekran Paylaş"
-                };
-                if ui.button(scr_lbl).clicked() {
-                    self.toggle_screen();
-                }
-
-                if ui
-                    .selectable_label(self.test_pattern_on, "Test Deseni")
-                    .clicked()
-                {
-                    self.test_pattern_on = !self.test_pattern_on;
-                    if !self.test_pattern_on {
-                        self.textures.remove("local_cam");
-                    }
-                    self.announce_media_state();
-                }
-
-                ui.separator();
-                let vad_text = if self.mic_speaking {
-                    "KONUŞUYOR (VAD)"
-                } else {
-                    "Sessiz"
-                };
-                ui.add(
-                    egui::ProgressBar::new((self.mic_rms * 5.0).clamp(0.0, 1.0))
-                        .desired_width(130.0)
-                        .text(vad_text),
-                );
-            });
-        });
-
-        // ORTA PANEL: Canlı Video / Ekran Izgarası
+    fn draw_center(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.phase == RoomPhase::Outside {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.heading("Bir odaya girin");
+                    ui.label("Odada değilsiniz. Yeni oda kurun veya size gönderilen biletle katılın.");
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Görünen ad");
+                        ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(180.0));
+                    });
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.strong("Oda kur");
+                        ui.horizontal(|ui| {
+                            ui.label("Oda adı");
+                            ui.add(egui::TextEdit::singleline(&mut self.room_name).desired_width(200.0));
+                        });
+                        ui.checkbox(&mut self.enable_stun, "STUN (dış IP)");
+                        ui.checkbox(&mut self.enable_upnp, "UPnP");
+                        if ui.button("Oda kur").clicked() {
+                            self.create_room();
+                        }
+                    });
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.strong("Bilet ile katıl");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.join_ticket_input)
+                                .hint_text("p2poda1:... yapıştırın")
+                                .desired_width(400.0),
+                        );
+                        if ui.button("Katıl").clicked() {
+                            self.join_room();
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new(&self.status_line).italics());
+                });
+                return;
+            }
+
+            if self.phase == RoomPhase::Connecting {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(20.0);
+                    ui.heading(format!("{} odasına bağlanılıyor", self.active_room));
+                    ui.label("Firewall veya CGNAT varsa yanıt biletini oda sahibine gönderin.");
+                    if !self.my_answer_ticket.is_empty() && ui.button("Yanıt biletini kopyala").clicked() {
+                        ctx.copy_text(self.my_answer_ticket.clone());
+                    }
+                });
+            }
+
             if self.textures.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Aktif kamera veya ekran yayını yok.
-Aşağıdan Kamera, Ekran Paylaş veya Test Deseni açabilirsiniz.");
+                    ui.label("Kamera veya ekran yayını yok.\nAlttan mikrofon, kamera veya ekran paylaşımını açabilirsiniz.");
                 });
             } else {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        for (key, tex) in &self.textures {
-                            ui.group(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.small(key);
-                                    ui.image((tex.id(), egui::vec2(320.0, 180.0)));
+                        let mut keys: Vec<String> = self.textures.keys().cloned().collect();
+                        keys.sort();
+                        for key in keys {
+                            if let Some(tex) = self.textures.get(&key) {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        let label = if key == "local_cam" {
+                                            "Siz".to_string()
+                                        } else if key == "local_screen" {
+                                            "Ekranınız".to_string()
+                                        } else {
+                                            key.trim_start_matches("peer_").chars().take(10).collect()
+                                        };
+                                        ui.small(label);
+                                        ui.image((tex.id(), egui::vec2(320.0, 180.0)));
+                                    });
                                 });
-                            });
+                            }
                         }
                     });
                 });
             }
         });
     }
+
+
 }
 
 fn main() -> eframe::Result<()> {

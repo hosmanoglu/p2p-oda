@@ -97,6 +97,8 @@ pub enum GossipMessage {
         from_name: String,
         text: String,
     },
+    /// Oda sahibinin imzaladığı moderasyon kararı (kick / ban / unban / ban listesi).
+    Moderation(crate::moderation::SignedModeration),
 }
 
 /// Dosya indirme isteği (alıcı -> gönderici, /p2p-oda/file/1).

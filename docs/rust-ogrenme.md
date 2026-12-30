@@ -66,3 +66,10 @@ Oda bileti rastgele 32 baytlık bir sır taşır. Bağlanan taraf bu sırrı gö
 
 ## 12. Güvenilmeyen dosya adı
 Karşıdan gelen dosya adı bir yol olabilir. `rsplit` ile `/` ve `\\` ayraçlarından sonraki son parça alınır; böylece `../` ve `C:\\` etkisiz kalır. `Path` birleştirmeden önce bu temizlik yapılmazsa dosya indirme klasörünün dışına yazılabilir.
+
+
+## 13. Ed25519 imza ve sahiplik
+İmza, bir mesajın belirli bir gizli anahtarla üretildiğini kanıtlar. Doğrulama yalnızca açık anahtarı kullanır, gizli anahtarı bilmek gerekmez. p2p-oda'da oda sahibinin kimliği açık anahtardır; kick ve ban kararları bu anahtarla imzalanır. Başkası aynı kararı üretse bile imza tutmaz.
+
+## 14. Sürüm numarası ile replay koruması
+İmzalı bir mesaj geçerli olsa bile daha önce gönderilmiş olabilir. Her karara artan bir sürüm koyup yalnızca daha yeni sürümü kabul edersek, eski mesajın tekrar gönderilmesi etkisiz kalır.

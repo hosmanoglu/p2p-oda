@@ -68,3 +68,13 @@ Türk ISS'lerinde (TTNET, Superonline, TurkNet vb.) IPv4 tarafında CGNAT yaygı
 - **Düşük gecikme:** real-time açık, kare yeniden sıralama (B-frame) kapalı, GOP openh264 ile aynı (thumbnail 15, kamera 30, ekran 24). Simulcast katmanları ve bitrate'ler değişmedi (45 / 350 / 600 kbps).
 - **Bağlama notu:** `apple-cf` Swift köprüleri içerdiği için `crates/media/build.rs`, bağlayıcıya Swift uyumluluk kütüphanesi dizinini (`xcode-select -p`/usr/lib/swift/macosx) ekler.
 - **Ölçüm (release, 640x360, 120 kare kodlama, işlemci zamanı):** VideoToolbox 0.033 s, openh264 0.322 s (~10 kat daha az CPU). Duvar saati 0.253 s / 0.323 s.
+
+
+## Moderasyon ve oda sahipliği
+
+- Oda sahibi, odayı kuran peer'ın uç nokta kimliğidir (Ed25519). Bu kimlik oda biletine `owner_id` olarak yazılır.
+- Atma, ban ve ban kaldırma kararları sahibin gizli anahtarıyla imzalanır ve gossip ile yayılır. Her peer imzayı biletteki sahip kimliğiyle doğrular.
+- Her kararda artan sürüm numarası vardır. Eski veya tekrar gelen sürüm reddedilir.
+- Kick hedefi odadan çıkarır; aynı biletle tekrar girebilir. Ban, kimliği ban listesine ekler ve el sıkışmada reddeder.
+- Banlı kişi uygulamayı yeniden başlatınca yeni kimlik alabilir. Buna karşı sahip "Oda şifresini yenile" ile yeni sır üretir ve yeni sırrı yalnızca banlı olmayan yetkili üyelere doğrudan bağlantıyla gönderir.
+- Sahiplik bu oturumdaki anahtara bağlıdır. Uygulama yeniden başlarsa uç nokta anahtarı değişir ve eski sahiplik sürmez.

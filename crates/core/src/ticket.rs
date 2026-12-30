@@ -46,15 +46,25 @@ pub struct RoomTicket {
     /// 32 baytlık rastgele oda sırrı. Bileti olmayan odaya giremez. Bilet = davetiye + anahtar.
     #[serde(default)]
     pub room_secret: [u8; 32],
+    /// Oda sahibinin kimliği (kuran peer'ın EndpointId'si). Moderasyon imzaları bununla doğrulanır.
+    #[serde(default)]
+    pub owner_id: String,
     pub peers: Vec<PeerTicketInfo>,
 }
 
 impl RoomTicket {
-    pub fn new(room_name: String, topic_id: TopicId, creator: PeerTicketInfo, room_secret: [u8; 32]) -> Self {
+    pub fn new(
+        room_name: String,
+        topic_id: TopicId,
+        creator: PeerTicketInfo,
+        room_secret: [u8; 32],
+        owner_id: String,
+    ) -> Self {
         Self {
             room_name,
             topic_bytes: *topic_id.as_bytes(),
             room_secret,
+            owner_id,
             peers: vec![creator],
         }
     }
@@ -90,6 +100,9 @@ impl RoomTicket {
         }
         if ticket.room_secret == [0u8; 32] {
             bail!("Bilette oda sırrı yok (eski sürüm bileti?)");
+        }
+        if ticket.owner_id.is_empty() || ticket.owner_id.len() > 128 {
+            bail!("Bilette oda sahibi kimliği yok (eski sürüm bileti?)");
         }
         Ok(ticket)
     }
@@ -162,7 +175,7 @@ mod tests {
                 "192.168.1.5:4000".parse().unwrap(),
             ],
         };
-        let offer = RoomTicket::new("TR-NL Odasi".into(), topic, info.clone(), [9u8; 32]);
+        let offer = RoomTicket::new("TR-NL Odasi".into(), topic, info.clone(), [9u8; 32], "owner".into());
         let encoded = offer.encode().unwrap();
         assert!(encoded.starts_with("p2poda1:"));
         let decoded = RoomTicket::decode(&encoded).unwrap();
