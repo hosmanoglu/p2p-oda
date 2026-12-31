@@ -4528,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-oda-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4542,7 +4542,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-oda-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4564,7 +4564,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-oda-media"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "apple-cf",
